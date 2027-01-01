@@ -639,6 +639,27 @@ struct mavis_ext_hdr_v1 {
     uint32_t result;
 } __attribute__((__packed__));
 
+// the result codes of a back-end answer that the application takes; with another code a request gets no answer
+static __inline__ int mavis_ext_result_valid(long r)
+{
+    return r == MAVIS_FINAL || r == MAVIS_TIMEOUT || r == MAVIS_DOWN;
+}
+
+// The stderr pipe of a back-end child. The event loop logs each line as "<name>: <pid>: <line>" until the pipe ends,
+// also after the child ended; then the reader closes fd and frees itself. name must stay valid until then.
+struct mavis_stderr;
+void mavis_stderr_start(struct io_context *, int fd, pid_t, const char *name, struct mavis_stderr **list);
+// Logs the bytes that are in the pipes of the list now, then closes them: no event loop reads them later.
+void mavis_stderr_drain(struct mavis_stderr **list);
+
+// A child that the module no longer uses can still run (it closed stdout). The list keeps its io_child handle (child
+// NULL: none), and releases the handles of the children in it that ended, this one too.
+struct io_child_struct;
+struct mavis_retired;
+void mavis_child_retire(struct io_child_struct *child, struct mavis_retired **list);
+// Sends SIGTERM to each child of the list that is not reaped, and releases the handles.
+void mavis_child_retired_end(struct mavis_retired **list);
+
 #if defined(MAVIS_name) && defined(DEBUG)
 #undef DebugIn
 #undef DebugOut

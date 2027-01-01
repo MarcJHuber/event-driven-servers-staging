@@ -433,7 +433,6 @@ static void catchhup(int i __attribute__((unused)))
 static void setup_signals()
 {
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
     signal(SIGHUP, catchhup);
     signal(SIGTERM, catchhup);
 }

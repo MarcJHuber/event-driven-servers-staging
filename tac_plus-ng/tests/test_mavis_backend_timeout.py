@@ -14,9 +14,9 @@ import time
 import unittest
 
 import test_mavis_unsent as unsent
-from tactest import DaemonTestCase, concurrently, config, tacacs
+from tactest import LINUX, DaemonTestCase, concurrently, config, tacacs
 from tactest import mavis_timeout_backend as backend
-from tactest.daemon import parse_only, prefix, sanitizer_env
+from tactest.daemon import parse_only, prefix, proc_stat, sanitizer_env
 from test_mavis import BACKEND, PERMIT
 
 HAS_MT = os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so"))
@@ -222,12 +222,17 @@ class StoppedChildrenAreNotThrottled(DaemonTestCase):
 
 
 def running(pid):
-    """The back-end process pid has not ended (the worker ignores SIGCHLD, so no zombie stays)."""
+    """The back-end process pid has not ended: it exists and is not a zombie (a zombie waits for the reap of the worker)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return True
+    if LINUX:
+        state = (proc_stat(pid) or ("Z",))[0]
+    else:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, text=True,
+                               check=False).stdout.strip() or "Z"
+    return not state.startswith("Z")
 
 
 class StoppedChildEnds(DaemonTestCase):

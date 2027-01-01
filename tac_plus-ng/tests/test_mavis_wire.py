@@ -727,6 +727,25 @@ os.read(0, 1)
 """
 
 
+def wait_read(test, c):
+    """Wait until the daemon read all that was sent on connection c: the request of a packet is then in the MAVIS
+    module (Linux, IPv4; /proc/net/tcp prints the address in host order)."""
+    def end(addr):
+        return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(addr[0]))[0], addr[1])
+
+    mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
+    deadline = time.monotonic() + 10
+    while True:
+        with open("/proc/net/tcp") as f:
+            queues = {tuple(fields[1:3]): fields[4] for fields in (line.split() for line in f.readlines()[1:])}
+        # tx_queue:rx_queue; the client: nothing to acknowledge; the daemon: nothing to read
+        sent, unread = queues.get((mine, peer), ""), queues.get((peer, mine), "")
+        if sent.startswith("00000000:") and unread.endswith(":00000000"):
+            return
+        test.assertLess(time.monotonic(), deadline, "the daemon did not read the packet")
+        time.sleep(0.01)
+
+
 class ExternalRequests(DaemonTestCase):
     """Logins through a tee module, which records each request in self.requests, ahead of external."""
 
@@ -759,24 +778,6 @@ class ExternalRequests(DaemonTestCase):
             if seen == list(users):
                 return
             self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
-            time.sleep(0.01)
-
-    def wait_read(self, c):
-        """Wait until the daemon read all that was sent on connection c: the request of a packet that the tee
-        module cannot record is then in the module (Linux, IPv4; /proc/net/tcp prints the address in host order)."""
-        def end(addr):
-            return "%08X:%04X" % (struct.unpack("=I", socket.inet_aton(addr[0]))[0], addr[1])
-
-        mine, peer = end(c.sock.getsockname()), end(c.sock.getpeername())
-        deadline = time.monotonic() + 10
-        while True:
-            with open("/proc/net/tcp") as f:
-                queues = {tuple(fields[1:3]): fields[4] for fields in (line.split() for line in f.readlines()[1:])}
-            # tx_queue:rx_queue; the client: nothing to acknowledge; the daemon: nothing to read
-            sent, unread = queues.get((mine, peer), ""), queues.get((peer, mine), "")
-            if sent.startswith("00000000:") and unread.endswith(":00000000"):
-                return
-            self.assertLess(time.monotonic(), deadline, "the daemon did not read the packet")
             time.sleep(0.01)
 
     def leave(self, user, *seen):
@@ -875,15 +876,18 @@ class ExternalThrottled(ExternalRequests):
 
     @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
     def test_canceled_request(self):
-        """The request of a client that left gets no answer, also after a respawn moved it to a new child."""
+        """The child with the request of a client that left ends, and the module starts a new child for "childs min".
+        The next request goes from child to child until the respawn throttles."""
         self.start()
         self.leave("gone")
         self.release_children()
+        # the child of the request ends, and the module starts a new child for "childs min"
         deadline = time.monotonic() + 20
-        while self.started() < self.RESPAWN_LIMIT:
+        while self.started() < 2:
             self.assertLess(time.monotonic(), deadline, f"only {self.started()} children started")
             time.sleep(0.05)
         self.assertEqual(self.login("after"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
         self.forget_children()
 
     @unittest.skipUnless(LINUX, "process census and TCP sockets of the worker from /proc")
@@ -1080,7 +1084,7 @@ class ExternalHeld(ExternalRequests):
                 self.assertEqual(s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETUSER")
                 self.assertEqual(s.cont(self.LONG_USER).status_name, "GETPASS")
                 s.send(tacacs.Packet.authen_continue("p" * 65000))
-                self.wait_read(c)
+                wait_read(self, c)
                 queued = pool.submit(self.login, "queued")
                 self.wait_requests("first", "queued")
                 self.release("first", "queued")

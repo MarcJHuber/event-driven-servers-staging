@@ -49,6 +49,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   int argc;					\
   int timeout;					\
   struct context *ctx;				\
+  struct mavis_stderr *errpipes;		\
+  struct mavis_retired *retired;		\
   rb_tree_t *by_serial;				\
   rb_tree_t *by_app_ctx;			\
   int envcount;					\
@@ -72,19 +74,16 @@ struct iobuf {
 struct context {
     mavis_ctx *mcx;
     pid_t pid;
-    char b_err[8192];
     size_t hdr_len;
     struct mavis_ext_hdr_v1 hdr;
     size_t b_in_want;
     size_t b_in_got;
-    size_t b_err_len;
-    int b_err_skip;
     struct iobuf *b_in;
     struct iobuf *b_out;
     struct iobuf *b_out_last;
     int fd_in;
     int fd_out;
-    int fd_err;
+    struct io_child_struct *child;
     int result;
     unsigned long long counter;
 };
@@ -252,16 +251,13 @@ static void free_iobufs(struct context *ctx)
     ctx->b_out_last = NULL;
 }
 
-static void drain_stderr(struct context *);
-
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
     int i;
 
-    // no event loop reads the stderr pipe any more: log what is in it (an exec error) while argv[0] is set
-    if (mcx->ctx)
-	drain_stderr(mcx->ctx);
+    // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
+    mavis_stderr_drain(&mcx->errpipes);
 
     for (rb_node_t * rbn = RB_first(mcx->by_serial); rbn; rbn = RB_next(rbn))
 	io_sched_drop(mcx->io, RB_payload(rbn, struct query *));
@@ -273,20 +269,20 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->argv);
 
     if (mcx->ctx) {
-	if (mcx->ctx->fd_in > -1)
+	if (mcx->ctx->fd_in > -1) {
 	    io_close(mcx->io, mcx->ctx->fd_in);
-	if (mcx->ctx->fd_out > -1)
 	    io_close(mcx->io, mcx->ctx->fd_out);
-	if (mcx->ctx->fd_err > -1)
-	    io_close(mcx->io, mcx->ctx->fd_err);
-	if (mcx->ctx) {
-	    kill(mcx->ctx->pid, SIGTERM);
 	}
+	// child NULL: child_died() gave the child to the retired list
+	if (mcx->ctx->child)
+	    io_child_kill(mcx->ctx->child, SIGTERM);
+	io_child_release(mcx->ctx->child);
 
 	free_iobufs(mcx->ctx);
 	free(mcx->ctx);
 	mcx->ctx = NULL;
     }
+    mavis_child_retired_end(&mcx->retired);
 
     if (mcx->env) {
 	for (i = 0; i < mcx->envcount; i++)
@@ -300,32 +296,9 @@ static void mavis_drop_in(mavis_ctx *mcx)
     io_destroy(mcx->io_context_local, NULL);
 }
 
-static void ctx_closed_stderr(struct context *ctx, int cur __attribute__((unused)))
-{
-    if (ctx->b_err_len) {
-	logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	ctx->b_err_len = 0;
-    }
-    ctx->b_err_skip = 0;
-    if (ctx->fd_err > -1)
-	io_close(ctx->mcx->io, ctx->fd_err);
-    ctx->fd_err = -1;
-}
-
 static void write_to_child(struct context *, int);
 static void start_query(struct context *, av_ctx *);
-static void read_err_from_child(struct context *, int);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
-
-// Logs the stderr bytes of the child that are in the pipe, then closes it; fd_err is non-blocking
-static void drain_stderr(struct context *ctx)
-{
-    // 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
-    for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
-	read_err_from_child(ctx, ctx->fd_err);
-    // no stderr bytes or state of this child go to the next one
-    ctx_closed_stderr(ctx, -1);
-}
 
 static void answer_query(mavis_ctx *mcx, struct query *q)
 {
@@ -355,7 +328,9 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	ctx->counter = 0;
 
-	io_child_set(ctx->pid, NULL, NULL);
+	// the child can still run after the end of stdout: mavis_drop_in() ends it
+	mavis_child_retire(ctx->child, &ctx->mcx->retired);
+	ctx->child = NULL;
 
 	if (ctx->fd_in > -1) {
 	    io_close(ctx->mcx->io, ctx->fd_in);
@@ -365,9 +340,6 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    io_close(ctx->mcx->io, ctx->fd_out);
 	    ctx->fd_out = -1;
 	}
-
-	// log what the child wrote to stderr before it ended (as an exec error); the next child reuses ctx
-	drain_stderr(ctx);
 
 	// the new child gets all live requests again, from the start of an empty queue
 	free_iobufs(ctx);
@@ -401,23 +373,16 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 }
 
 
-// assuption here was that the ctx's answer can be fully read and
-// we don't really need to care for blocking read() calls
-static void read_from_child(struct context *ctx, int cur __attribute__((unused)))
+// reads the header and then the body of an answer; each can come in parts
+static void read_from_child(struct context *ctx, int cur)
 {
-    int len = 0;
+    ssize_t len = 0;
     DebugIn(DEBUG_MAVIS);
 
     if (ctx->hdr_len < sizeof(struct mavis_ext_hdr_v1)) {
 	len = Read(ctx->fd_in, (char *) &ctx->hdr + ctx->hdr_len, sizeof(struct mavis_ext_hdr_v1) - ctx->hdr_len);
-	if (len < 0) {
-	  read_error:
-	    logmsg("%s: %lu: read error. Terminating ctx.", ctx->mcx->argv[0], (u_long) ctx->pid);
-	    kill(ctx->pid, SIGTERM);
-	    child_died(ctx, ctx->fd_in);
-	    DebugOut(DEBUG_MAVIS);
-	    return;
-	}
+	if (len <= 0)
+	    goto no_bytes;
 	ctx->hdr_len += len;
 	if (ctx->hdr_len != sizeof(struct mavis_ext_hdr_v1)) {
 	    DebugOut(DEBUG_MAVIS);
@@ -434,8 +399,8 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     }
     if (ctx->b_in->len < hbl) {
 	len = Read(ctx->fd_in, ctx->b_in->buf + ctx->b_in->len, hbl - ctx->b_in->len);
-	if (len < 0)
-	    goto bye;
+	if (len <= 0)
+	    goto no_bytes;
 	ctx->b_in->len += len;
 	if (ctx->b_in->len < hbl) {
 	    DebugOut(DEBUG_MAVIS);
@@ -472,14 +437,19 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
 	free(q);
 	goto bye;
     }
-    int invalid = !bad && ctx->mcx->io_context_parent && !mavis_av_valid(ac_in);
+    int result = (int) ntohl(ctx->hdr.result);
+    int bad_code = !bad && !mavis_ext_result_valid(result);
+    int invalid = !bad && (bad_code || (ctx->mcx->io_context_parent && !mavis_av_valid(ac_in)));
     if (bad) {
 	av_copy(ac_in, q->ac);
 	av_list_set_malformed(ac_in, AV_A_MEMBEROF, ctx->mcx->identifier);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
     } else if (invalid) {
-	// mavis_send_answer() would refuse the answer: the request gets a backend error
-	logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
+	// mavis_send_answer() would refuse the answer, or the application would wait: the request gets a backend error
+	if (bad_code)
+	    logmsg("%s: %lu: invalid result code %d", ctx->mcx->argv[0], (u_long) ctx->pid, result);
+	else
+	    logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 	av_copy(ac_in, q->ac);
 	av_set(ac_in, AV_A_RESULT, AV_V_RESULT_ERROR);
 	q_tmp.serial = av_get(ac_in, AV_A_SERIAL);
@@ -489,7 +459,7 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     av_free(q->ac);
     q->ac = ac_in;
     q->serial = q_tmp.serial;
-    q->result = (bad || invalid) ? MAVIS_FINAL : ntohl(ctx->hdr.result);
+    q->result = (bad || invalid) ? MAVIS_FINAL : result;
 
     if (q->result == MAVIS_FINAL) {
 	char *r = av_get(ac_in, AV_A_RESULT);
@@ -510,6 +480,26 @@ static void read_from_child(struct context *ctx, int cur __attribute__((unused))
     ctx->hdr_len = 0;
     free_iobuf(ctx->b_in);
     ctx->b_in = NULL;
+    DebugOut(DEBUG_MAVIS);
+    return;
+
+  no_bytes:
+    // the rest of the answer comes later
+    if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	DebugOut(DEBUG_MAVIS);
+	return;
+    }
+    // the end of stdout: select(2) gives it as readable again and again, so the child ends here
+    if (!len) {
+	child_died(ctx, cur);
+	DebugOut(DEBUG_MAVIS);
+	return;
+    }
+
+  read_error:
+    logmsg("%s: %lu: read error. Terminating ctx.", ctx->mcx->argv[0], (u_long) ctx->pid);
+    io_child_kill(ctx->child, SIGTERM);
+    child_died(ctx, ctx->fd_in);
     DebugOut(DEBUG_MAVIS);
 }
 
@@ -540,61 +530,11 @@ static void write_to_child(struct context *ctx, int cur)
     DebugOut(DEBUG_PROC);
 }
 
-static void read_err_from_child(struct context *ctx, int cur __attribute__((unused)))
-{
-    ssize_t len;
-
-    DebugIn(DEBUG_PROC);
-
-    len = Read(ctx->fd_err, ctx->b_err + ctx->b_err_len, sizeof(ctx->b_err) - ctx->b_err_len - 1);
-
-    Debug((DEBUG_PROC, " fd %d: read %d bytes (errno: %d, pid: %d\n", cur, (int) len, errno, (int) ctx->pid));
-
-    Debug((DEBUG_ALL, ">>>%.*s<<<\n", (int) len, ctx->b_err + ctx->b_err_len));
-
-    if (len > 0) {
-	char *linestart = ctx->b_err;
-	char *lineend;
-	size_t off;
-
-	ctx->b_err_len += len;
-	ctx->b_err[ctx->b_err_len] = 0;
-
-	// drop the rest of a line that was logged truncated
-	if (ctx->b_err_skip) {
-	    lineend = memchr(linestart, '\n', ctx->b_err_len);
-	    ctx->b_err_skip = !lineend;
-	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
-	}
-
-	// memchr(): a NUL in a line does not hide the line end
-	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
-	    *lineend = 0;
-	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
-	    linestart = lineend + 1;
-	}
-
-	off = linestart - ctx->b_err;
-	if (off)
-	    memmove(ctx->b_err, linestart, ctx->b_err_len - off + 1);
-	ctx->b_err_len -= off;
-
-	// a full buffer without a line end: a read of 0 bytes would look like EOF
-	if (ctx->b_err_len == sizeof(ctx->b_err) - 1) {
-	    logmsg("%s: %lu: [truncated] %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	    ctx->b_err_len = 0;
-	    ctx->b_err_skip = 1;
-	}
-    } else			//if (errno != EAGAIN)
-	ctx_closed_stderr(ctx, cur);
-
-    DebugOut(DEBUG_PROC);
-}
-
 static int fork_ctx(mavis_ctx *mcx)
 {
     int fi[2], fo[2], fe[2];
     pid_t ctxpid;
+    struct io_child_struct *child = NULL;
 
     if (mcx->reaphist[mcx->reapcur] >= io_now.tv_sec) {
 	logmsg("%s: %s respawning too fast; throttling for %ld seconds.", MAVIS_name, mcx->path, (u_long) (mcx->reaphist[mcx->reapcur] - io_now.tv_sec));
@@ -629,7 +569,7 @@ static int fork_ctx(mavis_ctx *mcx)
 
     // before fork(): the child does not allocate the environment
     char **env = backend_env(mcx->env, common_data.coredumpdir);
-    switch ((ctxpid = io_child_fork(NULL, NULL))) {
+    switch ((ctxpid = io_child_fork(&child))) {
     case 0:
 	close(fi[1]);
 	close(fo[0]);
@@ -656,7 +596,6 @@ static int fork_ctx(mavis_ctx *mcx)
 	return -1;
     }
     free(env);
-    signal(SIGCHLD, SIG_IGN);
 
     close(fi[0]);
     close(fo[1]);
@@ -683,9 +622,9 @@ static int fork_ctx(mavis_ctx *mcx)
 	mcx->ctx = Xcalloc(1, sizeof(struct context));
     mcx->ctx->mcx = mcx;
     mcx->ctx->pid = ctxpid;
+    mcx->ctx->child = child;
     mcx->ctx->fd_out = fi[1];
     mcx->ctx->fd_in = fo[0];
-    mcx->ctx->fd_err = fe[0];
 
     io_register(mcx->io, mcx->ctx->fd_out, mcx->ctx);
     io_set_cb_o(mcx->io, mcx->ctx->fd_out, (void *) write_to_child);
@@ -698,14 +637,9 @@ static int fork_ctx(mavis_ctx *mcx)
     io_set_cb_i(mcx->io, mcx->ctx->fd_in, (void *) read_from_child);
     io_set_cb_h(mcx->io, mcx->ctx->fd_in, (void *) child_died);
     io_set_cb_e(mcx->io, mcx->ctx->fd_in, (void *) child_died);
-    io_set_i(mcx->io, mcx->ctx->fd_err);
+    io_set_i(mcx->io, mcx->ctx->fd_in);
 
-    io_register(mcx->io, mcx->ctx->fd_err, mcx->ctx);
-    io_clr_cb_o(mcx->io, mcx->ctx->fd_err);
-    io_set_cb_i(mcx->io, mcx->ctx->fd_err, (void *) read_err_from_child);
-    io_set_cb_h(mcx->io, mcx->ctx->fd_err, (void *) ctx_closed_stderr);
-    io_set_cb_e(mcx->io, mcx->ctx->fd_err, (void *) ctx_closed_stderr);
-    io_set_i(mcx->io, mcx->ctx->fd_err);
+    mavis_stderr_start(mcx->io, fe[0], ctxpid, mcx->argv[0], &mcx->errpipes);
 
     return 0;
 }

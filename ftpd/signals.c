@@ -33,7 +33,6 @@ void catchalrm(int i __attribute__((unused)))
 void setup_signals()
 {
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
     signal(SIGHUP, catchhup);
     signal(SIGTERM, catchhup);
     signal(SIGALRM, catchalrm);

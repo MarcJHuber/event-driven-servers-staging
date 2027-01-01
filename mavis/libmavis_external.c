@@ -58,7 +58,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   rb_tree_t *backlog_fifo;			\
   rb_tree_t *backlog_app_ctx;			\
   rb_tree_t *outgoing;				\
-  rb_tree_t *junkcontexts;			\
+  struct mavis_stderr *errpipes;		\
+  struct mavis_retired *retired;		\
   time_t lastdump;				\
   u_long backlog_cur;				\
   u_long backlog_max;				\
@@ -80,21 +81,19 @@ struct context {
     pid_t pid;
     char *b_in;
     char b_out[66536];
-    char b_err[8192];
     size_t b_in_size;
     size_t b_in_len;
     size_t b_out_len;
-    size_t b_err_len;
-    int b_err_skip;
     size_t b_in_off;
     size_t b_out_off;
     int fd_in;
     int fd_out;
-    int fd_err;
+    struct io_child_struct *child;
     u_int in_use:1;
     u_int canceled:1;
     u_int once:1;		// a new child does not get the request again
     u_int timedout:1;		// the child did not answer in time: the request gets MAVIS_TIMEOUT
+    u_int idle_output:1;	// the module logged output of the child while it had no request
     av_ctx *ac;
     int index;
     int result;
@@ -148,15 +147,6 @@ static int compare_app_ctx(const void *v1, const void *v2)
     return 0;
 }
 
-static int compare_ctx(const void *v1, const void *v2)
-{
-    if (v1 < v2)
-	return -1;
-    if (v1 > v2)
-	return +1;
-    return 0;
-}
-
 static void free_payload(void *p)
 {
     av_free(((struct query *) p)->ac);
@@ -173,16 +163,13 @@ static void free_context_memory(struct context *ctx)
     free(ctx);
 }
 
-static void free_context(void *c)
+static void free_context(struct context *ctx)
 {
-    struct context *ctx = (struct context *) c;
-
-    if (ctx->fd_err > -1)
-	io_close(ctx->mcx->io, ctx->fd_err);
     if (ctx->fd_in > -1)
 	io_close(ctx->mcx->io, ctx->fd_in);
     if (ctx->fd_out > -1)
 	io_close(ctx->mcx->io, ctx->fd_out);
+    io_child_release(ctx->child);
     free_context_memory(ctx);
 }
 
@@ -217,7 +204,6 @@ static int mavis_init_in(mavis_ctx *mcx)
     mcx->backlog_app_ctx = RB_tree_new(compare_app_ctx, NULL);
     mcx->backlog_fifo = RB_tree_new(compare_fifo, free_payload);
     mcx->outgoing = RB_tree_new(compare_app_ctx, free_payload);
-    mcx->junkcontexts = RB_tree_new(compare_ctx, free_context);
 
     DebugOut(DEBUG_MAVIS);
     return MAVIS_INIT_OK;
@@ -339,21 +325,11 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     }
 }
 
-static void drain_stderr(struct context *);
-
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
     // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
-    for (int i = 0; i < mcx->child_max; i++)
-	if (mcx->cx[i])
-	    drain_stderr(mcx->cx[i]);
-    for (rb_node_t * rbn; (rbn = RB_first(mcx->junkcontexts));) {
-	struct context *ctx = RB_payload(rbn, struct context *);
-	RB_delete_but_keep_data(mcx->junkcontexts, rbn);
-	drain_stderr(ctx);
-	free_context(ctx);
-    }
+    mavis_stderr_drain(&mcx->errpipes);
 
     free(mcx->path);
 
@@ -363,22 +339,11 @@ static void mavis_drop_in(mavis_ctx *mcx)
     for (int i = 0; i < mcx->child_max; i++)
 	if (mcx->cx[i]) {
 	    io_sched_drop(mcx->io, mcx->cx[i]);
-	    if (mcx->cx[i]->fd_in > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_in);
-	    if (mcx->cx[i]->fd_out > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_out);
-	    if (mcx->cx[i]->fd_err > -1)
-		io_close(mcx->io, mcx->cx[i]->fd_err);
-	    if (mcx->cx[i]) {
-		kill(mcx->cx[i]->pid, SIGTERM);
-	    }
-
+	    io_child_kill(mcx->cx[i]->child, SIGTERM);
 	    av_free(mcx->cx[i]->ac);
-
-	    free_context_memory(mcx->cx[i]);
+	    free_context(mcx->cx[i]);
 	}
-
-    RB_tree_delete(mcx->junkcontexts);
+    mavis_child_retired_end(&mcx->retired);
 
     RB_tree_delete(mcx->backlog_app_ctx);
     RB_tree_delete(mcx->backlog_fifo);
@@ -396,19 +361,6 @@ static void mavis_drop_in(mavis_ctx *mcx)
     free(mcx->cx_stat);
 
     io_destroy(mcx->io_context_local, NULL);
-}
-
-static void child_closed_stderr(struct context *ctx, int cur __attribute__((unused)))
-{
-    if (ctx->b_err_len) {
-	logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	ctx->b_err_len = 0;
-    }
-    ctx->b_err_skip = 0;
-    if (ctx->fd_err > -1)
-	io_close(ctx->mcx->io, ctx->fd_err);
-    ctx->fd_err = -1;
-    RB_search_and_delete(ctx->mcx->junkcontexts, ctx);
 }
 
 static void write_to_child(struct context *, int);
@@ -466,87 +418,78 @@ static void start_backlog(struct context *ctx)
 
 static void child_died(struct context *ctx, int cur __attribute__((unused)))
 {
-    io_sched_drop(ctx->mcx->io, ctx);
+    mavis_ctx *mcx = ctx->mcx;
+    int i = ctx->index;
+
+    DebugIn(DEBUG_PROC);
+
+    io_sched_drop(mcx->io, ctx);
     if (ctx->fd_in > -1) {
-	io_close(ctx->mcx->io, ctx->fd_in);
+	io_close(mcx->io, ctx->fd_in);
 	ctx->fd_in = -1;
     }
     if (ctx->fd_out > -1) {
-	io_close(ctx->mcx->io, ctx->fd_out);
+	io_close(mcx->io, ctx->fd_out);
 	ctx->fd_out = -1;
     }
 
-    int i = ctx->index;
-    if (ctx->ac || !ctx->mcx->cx[i]->counter) {	// might be called multiple times else
-	DebugIn(DEBUG_PROC);
+    if (ctx->timedout) {
+	// child_timeout() logged it; the respawn throttle is for a child that ends by itself
+    } else if (ctx->counter < 2 && (ctx->ac || !ctx->counter)) {
+	logmsg("%s: %lu: terminated before finishing first request", mcx->argv[0], (u_long) ctx->pid);
+	mcx->reaphist[mcx->reapcur] = io_now.tv_sec + REAPINT;
+	mcx->reapcur++;
+	mcx->reapcur %= REAPMAX;
+    } else
+	logmsg("%s: %lu: terminated after processing %llu requests", mcx->argv[0], (u_long) ctx->pid, ctx->counter);
 
-	if (ctx->timedout) {
-	    // child_timeout() logged it; the respawn throttle is for a child that ends by itself
-	} else if (ctx->mcx->cx[i]->counter < 2) {
-	    logmsg("%s: %lu: terminated before finishing first request", ctx->mcx->argv[0], (u_long) ctx->pid);
-	    ctx->mcx->reaphist[ctx->mcx->reapcur] = io_now.tv_sec + REAPINT;
-	    ctx->mcx->reapcur++;
-	    ctx->mcx->reapcur %= REAPMAX;
-	} else {
-	    logmsg("%s: %lu: terminated after processing %llu requests", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->mcx->cx[i]->counter);
-	    ctx->mcx->cx[i]->counter = 2;
+    // the child can still run after the end of stdout: mavis_drop_in() ends it
+    mavis_child_retire(ctx->child, &mcx->retired);
+    ctx->child = NULL;
+
+    mcx->cx[i] = NULL;
+    mcx->child_cur--;
+
+    // a new child for a child that had a request, or for "childs min"
+    if (ctx->ac || mcx->child_cur < mcx->child_min)
+	fork_child(mcx, i);
+
+    // the new child gets the request again, unless its session ended or the request went to no child
+    int again = ctx->ac && !ctx->canceled && !ctx->once && !ctx->timedout;
+
+    if (again && mcx->cx[i]) {
+	mcx->cx[i]->ac = ctx->ac;
+	ctx->ac = NULL;
+
+	mcx->cx_stat[i].counter++;
+	mcx->cx_stat[i].counter_p++;
+	start_query(mcx->cx[i]);
+    } else if (ctx->ac) {
+	mcx->usage--;
+	if (ctx->canceled)
+	    av_free(ctx->ac);
+	else {
+	    struct query *q = Xcalloc(1, sizeof(struct query));
+	    q->ac = ctx->ac;
+	    answer_error(mcx, q, ctx->timedout ? MAVIS_TIMEOUT : MAVIS_FINAL);
 	}
-
-	ctx->mcx->cx[i]->counter = 0;
-
-	io_child_set(ctx->pid, NULL, NULL);
-
-	ctx->index = -1;
-
-	if (ctx->fd_err > -1)
-	    RB_insert(ctx->mcx->junkcontexts, ctx);
-
-#ifdef DEBUG_RB
-	fprintf(stderr, "EXT insert junkcontexts %p\n", ctx);
-#endif
-
-	ctx->mcx->cx[i] = NULL;
-	ctx->mcx->child_cur--;
-
-	fork_child(ctx->mcx, i);
-
-	if (ctx->mcx->cx[i] && !ctx->once && !ctx->timedout) {
-	    ctx->mcx->cx[i]->ac = ctx->ac;
-	    ctx->mcx->cx[i]->canceled = ctx->canceled;
-	    ctx->ac = NULL;
-
-	    ctx->mcx->cx_stat[i].counter++;
-	    ctx->mcx->cx_stat[i].counter_p++;
-	    start_query(ctx->mcx->cx[i]);
-	} else if (ctx->ac) {
-	    mavis_ctx *mcx = ctx->mcx;
-	    mcx->usage--;
-	    if (ctx->canceled)
-		av_free(ctx->ac);
-	    else {
-		struct query *q = Xcalloc(1, sizeof(struct query));
-		q->ac = ctx->ac;
-		answer_error(mcx, q, ctx->timedout ? MAVIS_TIMEOUT : MAVIS_FINAL);
-	    }
-	    ctx->ac = NULL;
-	    if (mcx->cx[i])
-		start_backlog(mcx->cx[i]);
-	    // no child works on a request, so no answer takes the next request from the backlog
-	    while (!mcx->usage && !RB_empty(mcx->backlog_fifo)) {
-		rb_node_t *rbn = RB_first(mcx->backlog_fifo);
-		struct query *q = RB_payload(rbn, struct query *);
-		RB_search_and_delete(mcx->backlog_app_ctx, q);
-		RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
-		mcx->backlog_cur--;
-		answer_error(mcx, q, MAVIS_FINAL);
-	    }
+	ctx->ac = NULL;
+	if (mcx->cx[i])
+	    start_backlog(mcx->cx[i]);
+	// no child works on a request, so no answer takes the next request from the backlog
+	while (!mcx->usage && !RB_empty(mcx->backlog_fifo)) {
+	    rb_node_t *rbn = RB_first(mcx->backlog_fifo);
+	    struct query *q = RB_payload(rbn, struct query *);
+	    RB_search_and_delete(mcx->backlog_app_ctx, q);
+	    RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
+	    mcx->backlog_cur--;
+	    answer_error(mcx, q, MAVIS_FINAL);
 	}
-
-	if (ctx->fd_err < 0)
-	    free_context_memory(ctx);
-
-	DebugOut(DEBUG_PROC);
     }
+
+    free_context(ctx);
+
+    DebugOut(DEBUG_PROC);
 }
 
 static void child_timeout(struct context *ctx, int cur __attribute__((unused)))
@@ -554,8 +497,17 @@ static void child_timeout(struct context *ctx, int cur __attribute__((unused)))
     logmsg("%s: %lu: no answer in %d seconds. Terminating.", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->mcx->timeout);
     ctx->timedout = 1;
     // SIGKILL: a back-end that ignores SIGTERM would stay next to its replacement
-    kill(ctx->pid, SIGKILL);
+    io_child_kill(ctx->child, SIGKILL);
     child_died(ctx, -1);
+}
+
+// the result code after the "=" of an answer, or -1 for a code that the application does not take
+static int result_code(char *s)
+{
+    char *end;
+    errno = 0;
+    long l = strtol(s, &end, 10);
+    return (errno || end == s || *end != '\n' || !mavis_ext_result_valid(l)) ? -1 : (int) l;
 }
 
 static void read_from_child(struct context *ctx, int cur)
@@ -577,6 +529,15 @@ static void read_from_child(struct context *ctx, int cur)
 	ctx->b_in_size = size;
     }
     len = Read(ctx->fd_in, ctx->b_in + ctx->b_in_len, ctx->b_in_size - ctx->b_in_len - 1);
+
+    // the module reads an idle child too, to see its end at once; no request takes such output
+    if (len > 0 && !ctx->ac) {
+	if (!ctx->idle_output)
+	    logmsg("%s: %lu: output without a request, dropped", ctx->mcx->argv[0], (u_long) ctx->pid);
+	ctx->idle_output = 1;
+	DebugOut(DEBUG_MAVIS);
+	return;
+    }
 
     if (len > 0) {
 	char *t;
@@ -625,8 +586,6 @@ static void read_from_child(struct context *ctx, int cur)
 
 		    memcpy(serial_old, serial, serial_size);
 
-		    io_clr_i(ctx->mcx->io, ctx->fd_in);
-
 		    // Parse the answer into a fresh context instead of over
 		    // ctx->ac. ctx->ac holds the request this child is working
 		    // on; if the serial does not match it -- a child that
@@ -639,7 +598,7 @@ static void read_from_child(struct context *ctx, int cur)
 		    *++t = 0;
 		    // av_char_to_array() skips what is not a whole attribute line: such an answer is the request, refused
 		    int bad = av_wire_to_array(ans, ctx->b_in, (size_t) (t - ctx->b_in));
-		    int result = bad ? MAVIS_FINAL : atoi(++t);
+		    int result = bad ? MAVIS_FINAL : result_code(++t);
 		    memwipe(ctx->b_in, ctx->b_in_len);
 		    if (bad && av_get(ans, AV_A_SERIAL) && !strcmp(av_get(ans, AV_A_SERIAL), serial_old)) {
 			logmsg("%s: %lu: malformed answer", ctx->mcx->argv[0], (u_long) ctx->pid);
@@ -655,13 +614,19 @@ static void read_from_child(struct context *ctx, int cur)
 			else
 			    logmsg("%s: %lu: missing serial. Terminating.", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_free(ans);
-			kill(ctx->pid, SIGTERM);
+			io_child_kill(ctx->child, SIGTERM);
 			child_died(ctx, ctx->fd_in);
 			DebugOut(DEBUG_MAVIS);
 			return;
 		    }
 
-		    if (!bad && ctx->mcx->io_context_parent && !mavis_av_valid(ans)) {
+		    if (result < 0) {
+			// the application would wait for an answer with this code: the request gets a backend error
+			logmsg("%s: %lu: invalid result code", ctx->mcx->argv[0], (u_long) ctx->pid);
+			av_copy(ans, ctx->ac);
+			av_set(ans, AV_A_RESULT, AV_V_RESULT_ERROR);
+			result = MAVIS_FINAL;
+		    } else if (!bad && ctx->mcx->io_context_parent && !mavis_av_valid(ans)) {
 			// mavis_send_answer() would refuse the answer: the request gets a backend error
 			logmsg("%s: %lu: invalid answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_copy(ans, ctx->ac);
@@ -705,7 +670,7 @@ static void read_from_child(struct context *ctx, int cur)
 		    return;
 		}
 	    }
-    } else			//if(errno != EAGAIN)
+    } else if (!len || (errno != EAGAIN && errno != EWOULDBLOCK))
 	child_died(ctx, cur);
     DebugOut(DEBUG_MAVIS);
 }
@@ -731,71 +696,11 @@ static void write_to_child(struct context *ctx, int cur)
     DebugOut(DEBUG_PROC);
 }
 
-static void read_err_from_child(struct context *ctx, int cur __attribute__((unused)))
-{
-    ssize_t len;
-
-    DebugIn(DEBUG_PROC);
-
-    len = Read(ctx->fd_err, ctx->b_err + ctx->b_err_len, sizeof(ctx->b_err) - ctx->b_err_len - 1);
-
-    Debug((DEBUG_PROC, " fd %d: read %d bytes (errno: %d, pid: %d\n", cur, (int) len, errno, (int) ctx->pid));
-
-    Debug((DEBUG_ALL, ">>>%.*s<<<\n", (int) len, ctx->b_err + ctx->b_err_len));
-
-    if (len > 0) {
-	char *linestart = ctx->b_err;
-	char *lineend;
-	size_t off;
-
-	ctx->b_err_len += len;
-	ctx->b_err[ctx->b_err_len] = 0;
-
-	// drop the rest of a line that was logged truncated
-	if (ctx->b_err_skip) {
-	    lineend = memchr(linestart, '\n', ctx->b_err_len);
-	    ctx->b_err_skip = !lineend;
-	    linestart = lineend ? lineend + 1 : linestart + ctx->b_err_len;
-	}
-
-	// memchr(): a NUL in a line does not hide the line end
-	while ((lineend = memchr(linestart, '\n', ctx->b_err + ctx->b_err_len - linestart))) {
-	    *lineend = 0;
-	    logmsg("%s: %lu: %s", ctx->mcx->argv[0], (u_long) ctx->pid, linestart);
-	    linestart = lineend + 1;
-	}
-
-	off = linestart - ctx->b_err;
-	if (off)
-	    memmove(ctx->b_err, linestart, ctx->b_err_len - off + 1);
-	ctx->b_err_len -= off;
-
-	// a full buffer without a line end: a read of 0 bytes would look like EOF
-	if (ctx->b_err_len == sizeof(ctx->b_err) - 1) {
-	    logmsg("%s: %lu: [truncated] %s", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->b_err);
-	    ctx->b_err_len = 0;
-	    ctx->b_err_skip = 1;
-	}
-    } else			//if (errno != EAGAIN)
-	child_closed_stderr(ctx, cur);
-
-    DebugOut(DEBUG_PROC);
-}
-
-// Logs the stderr bytes of a child that are in the pipe; fd_err is non-blocking. ctx must not be in junkcontexts.
-static void drain_stderr(struct context *ctx)
-{
-    // 256 reads cover 1 MiB, the default largest pipe of an unprivileged process (Linux)
-    for (int i = 0; i < 256 && ctx->fd_err > -1; i++)
-	read_err_from_child(ctx, ctx->fd_err);
-    if (ctx->fd_err > -1)
-	child_closed_stderr(ctx, -1);
-}
-
 static int fork_child(mavis_ctx *mcx, int i)
 {
     int fi[2], fo[2], fe[2];
     pid_t childpid;
+    struct io_child_struct *child = NULL;
 
     if (mcx->reaphist[mcx->reapcur] >= io_now.tv_sec) {
 	logmsg("%s: %s respawning too fast; throttling for %ld seconds.", MAVIS_name, mcx->path, (u_long) (mcx->reaphist[mcx->reapcur] - io_now.tv_sec));
@@ -830,7 +735,7 @@ static int fork_child(mavis_ctx *mcx, int i)
 
     // before fork(): the child does not allocate the environment
     char **env = backend_env(mcx->env, common_data.coredumpdir);
-    switch ((childpid = io_child_fork(NULL, NULL))) {
+    switch ((childpid = io_child_fork(&child))) {
     case 0:
 	close(fi[1]);
 	close(fo[0]);
@@ -870,7 +775,6 @@ static int fork_child(mavis_ctx *mcx, int i)
 	return -1;
     }
     free(env);
-    signal(SIGCHLD, SIG_IGN);
 
     close(fi[0]);
     close(fo[1]);
@@ -897,9 +801,9 @@ static int fork_child(mavis_ctx *mcx, int i)
     mcx->cx[i]->mcx = mcx;
     mcx->cx[i]->index = i;
     mcx->cx[i]->pid = childpid;
+    mcx->cx[i]->child = child;
     mcx->cx[i]->fd_out = fi[1];
     mcx->cx[i]->fd_in = fo[0];
-    mcx->cx[i]->fd_err = fe[0];
 
     mcx->child_cur++;
 
@@ -914,13 +818,9 @@ static int fork_child(mavis_ctx *mcx, int i)
     io_set_cb_i(mcx->io, mcx->cx[i]->fd_in, (void *) read_from_child);
     io_set_cb_h(mcx->io, mcx->cx[i]->fd_in, (void *) child_died);
     io_set_cb_e(mcx->io, mcx->cx[i]->fd_in, (void *) child_died);
+    io_set_i(mcx->io, mcx->cx[i]->fd_in);
 
-    io_register(mcx->io, mcx->cx[i]->fd_err, mcx->cx[i]);
-    io_clr_cb_o(mcx->io, mcx->cx[i]->fd_err);
-    io_set_cb_i(mcx->io, mcx->cx[i]->fd_err, (void *) read_err_from_child);
-    io_set_cb_h(mcx->io, mcx->cx[i]->fd_err, (void *) child_closed_stderr);
-    io_set_cb_e(mcx->io, mcx->cx[i]->fd_err, (void *) child_closed_stderr);
-    io_set_i(mcx->io, mcx->cx[i]->fd_err);
+    mavis_stderr_start(mcx->io, fe[0], childpid, mcx->argv[0], &mcx->errpipes);
     mcx->cx_stat[i].startup++;
     mcx->cx_stat[i].startup_p++;
 
@@ -993,6 +893,10 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	mcx->lastdump = io_now.tv_sec;
 
 	res = MAVIS_DOWN;
+    } else if (!av_get(*ac, AV_A_SERIAL)) {
+	// a script can unset SERIAL; read_from_child() finds the request of an answer by it
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	res = MAVIS_FINAL;
     } else if (mcx->usage == mcx->child_max) {
 	struct query *q = Xcalloc(1, sizeof(struct query));
 	char *serial = av_get(*ac, AV_A_SERIAL);
