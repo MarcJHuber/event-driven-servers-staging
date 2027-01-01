@@ -15,6 +15,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 #include "mavisd/headers.h"
 #include "misc/memops.h"
+#include "misc/io_child.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -56,6 +57,15 @@ static void catchterm(int i)
     errno = e;
 }
 
+static char reap_timer;		// the io_sched key of reap_children()
+
+// an ended back-end stays no zombie until the next request
+static void reap_children(void *ctx, int cur __attribute__((unused)))
+{
+    io_sched_renew(io, ctx);
+    io_child_reap();
+}
+
 void setup_signals()
 {
     master_pid = getpid();
@@ -80,5 +90,5 @@ void setup_signals()
     sa.sa_flags = SA_RESTART;
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
+    io_sched_add(io, &reap_timer, (void *) reap_children, 1, 0);
 }
