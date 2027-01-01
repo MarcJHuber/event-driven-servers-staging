@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 5b5f930f505a39e56b49589603c584fc031d7bd1 $
+   $Id: c7a02ab50119489865146172c58ffaba1205b7d5 $
      __________________________________________________________
 
    Table of Contents
@@ -2372,12 +2372,15 @@ mavis format custom_0 = "${server.address} ${server.port}"
        identifier of the certificate, serial is its serial number,
        both in lower-case hex digits. For a certificate without an
        authority key identifier, aki is the MD5 hash of the issuer
-       name. If the file exists, the daemon refuses the connection
-       and logs peer cert revoked. The worker processes must have
-       search access to the directories. The daemon also does this
-       check for each CA certificate that the client sends with
-       its certificate (ca cert revoked), but not for the CAs from
-       tls ca-file.
+       name. If the issuer name of such a certificate is empty, or
+       the daemon cannot print it, the daemon refuses the
+       connection and logs cert issuer name not printable. If the
+       file exists, the daemon refuses the connection and logs
+       peer cert revoked. The worker processes must have search
+       access to the directories. The daemon also does this check
+       for each CA certificate that the client sends with its
+       certificate (ca cert revoked), but not for the CAs from tls
+       ca-file.
        mavis_tacplus-ng_crl.pl --update --basedir=directory
        crl-url gets a CRL (DER format) and makes these files. Run
        it regularly, for example from cron. The module needs the
