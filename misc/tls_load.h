@@ -18,6 +18,8 @@ struct tls_files {
 struct tls_cert_from {
     SSL_CTX *ctx;
     const char *name;
+    SSL_CTX *ca_ctx;		// without a CA file: the context to take the CAs from
+    const char *ca_name;
 };
 
 // A value that is_uri() takes goes to the hook of its step, which puts it into the context and reports its own errors.

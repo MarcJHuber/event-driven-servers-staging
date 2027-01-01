@@ -6,10 +6,11 @@ needs TLS 1.3), TLS 1.3 through TACACS+ and "openssl s_client".
 """
 
 import ssl
+import unittest
 
-from tactest import tls
+from tactest import radius, tls
 from test_eap import EAP_CHILD_REALM_POLICY, EapTlsPeer, EapTlsTestCase
-from test_tls import DEVICES, RADSEC, TLS_REALM, TlsTestCase
+from test_tls import DEVICES, RADIUS_DEVICES, RADSEC, TLS_REALM, TlsTestCase, parse_realm
 
 PARENT_CIPHER, OTHER_CIPHER = "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384"
 PARENT_SUITE, OTHER_SUITE = "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"
@@ -21,7 +22,7 @@ def lists(cipher, suite=None, indent="\t"):
 
 
 class CipherLogins:
-    """Logins with one offered cipher (TLS 1.2) or suite (TLS 1.3): True if the daemon accepts it."""
+    """Logins with one offered cipher (TLS 1.2), suite (TLS 1.3) or DTLS 1.2 cipher: True if the daemon accepts it."""
 
     def tls12(self, listener, cipher):
         ctx = self.context("certnas", minimum=ssl.TLSVersion.TLSv1_2, maximum=ssl.TLSVersion.TLSv1_2, ciphers=cipher)
@@ -34,6 +35,15 @@ class CipherLogins:
                                  ["-tls1_3", "-ciphersuites", suite, "-cert", crt, "-key", key, "-CAfile", self.ca.cert,
                                   "-servername", "localhost"], timeout=10.0)
         return self.connect(sock=sock, timeout=10.0).pap("alice", "alicepw").ok
+
+    def dtls12(self, listener, cipher):
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports[listener]), self.ca.cert, self.certs["certnas"],
+                              timeout=5.0, cipher=cipher)
+        try:
+            return self.radius("radius/dtls", listener=listener, sock=sock, timeout=5.0).access_request(
+                "alice", "alicepw").code_name == "Access-Accept"
+        except (ConnectionError, TimeoutError, radius.ProtocolError):
+            return False
 
     def assertOnly(self, login, listener, accepted, refused):
         with self.subTest(listener=listener, offer=accepted):
@@ -78,6 +88,61 @@ class TlsCiphersOfTheParentRealmWithCaFile(CipherLogins, TlsTestCase):
         self.assertOnly(self.tls12, "cafile", PARENT_CIPHER, OTHER_CIPHER)
 
 
+class TlsCiphersOfTheChildRealm(CipherLogins, TlsTestCase):
+    """A child realm with only cipher lists of its own (no certificate, no "tls ca-file") applies them.
+
+    It used the contexts of its parent, so its lists did not apply. inner,
+    below lists, sets nothing and takes the lists of lists. suites sets
+    only "tls cipher-suites" and keeps the TLS 1.2 list of its parent.
+    """
+
+    UDP = True
+    LISTEN = {"parent12": "tls = yes aaa.protocol = radius.tls", "parent13": "tls = yes",
+              "lists12": "tls = yes aaa.protocol = radius.tls realm = lists", "lists13": "tls = yes realm = lists",
+              "listsdtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls realm = lists",
+              "inner12": "tls = yes aaa.protocol = radius.tls realm = inner", "inner13": "tls = yes realm = inner",
+              "suites12": "tls = yes aaa.protocol = radius.tls realm = suites", "suites13": "tls = yes realm = suites"}
+    BODY = (TLS_REALM + lists(PARENT_CIPHER, PARENT_SUITE) + RADIUS_DEVICES + RADSEC
+            + "\trealm lists {\n" + lists(OTHER_CIPHER, OTHER_SUITE, "\t\t") + "\t\trealm inner {\n\t\t}\n\t}\n"
+            + '\trealm suites {\n\t\ttls cipher-suites = "%s"\n\t}\n' % OTHER_SUITE)
+
+    @classmethod
+    def setUpClass(cls):
+        if not tls.dtls_client_available("-dtls1_2"):
+            raise unittest.SkipTest("openssl s_client has no -dtls1_2 or no -bind")
+        super().setUpClass()
+
+    def test_tls12(self):
+        self.assertOnly(self.tls12, "parent12", PARENT_CIPHER, OTHER_CIPHER)
+        self.assertOnly(self.tls12, "lists12", OTHER_CIPHER, PARENT_CIPHER)
+        self.assertOnly(self.tls12, "inner12", OTHER_CIPHER, PARENT_CIPHER)
+        self.assertOnly(self.tls12, "suites12", PARENT_CIPHER, OTHER_CIPHER)
+
+    def test_tls13(self):
+        self.assertOnly(self.tls13, "parent13", PARENT_SUITE, OTHER_SUITE)
+        self.assertOnly(self.tls13, "lists13", OTHER_SUITE, PARENT_SUITE)
+        self.assertOnly(self.tls13, "inner13", OTHER_SUITE, PARENT_SUITE)
+        self.assertOnly(self.tls13, "suites13", OTHER_SUITE, PARENT_SUITE)
+
+    def test_dtls12(self):
+        self.assertTrue(self.dtls12("listsdtls", OTHER_CIPHER))
+        self.assertFalse(self.dtls12("listsdtls", PARENT_CIPHER))
+
+    def test_client_certificate_of_another_ca_is_refused(self):
+        """The contexts of the child check a client certificate with the CAs of its parent."""
+        other = tls.CA(type(self).__name__ + "-other-ca")
+        self.addCleanup(other.remove)
+        cert = other.issue("certnas", "/CN=certnas.tactest")
+        ctx = self.ca.context(cert, minimum=ssl.TLSVersion.TLSv1_2, maximum=ssl.TLSVersion.TLSv1_2, ciphers=OTHER_CIPHER)
+        self.assertRefused(lambda: self.radius("radsec", listener="lists12", tls=ctx, timeout=5.0).access_request(
+            "alice", "alicepw").code_name == "Access-Accept", login=lambda ok: ok)
+
+    def test_parse_only_refuses_a_list_that_openssl_refuses(self):
+        code, out = parse_realm(self.ca, TLS_REALM % self.paths + '\trealm lists {\n\t\ttls ciphers = "NOSUCHCIPHER"\n\t}\n')
+        self.assertEqual(code, 78, out[-500:])
+        self.assertIn('realm lists: tls ciphers "NOSUCHCIPHER": SSL_CTX_set_cipher_list: ', out)
+
+
 class EapTlsCiphers(EapTlsTestCase):
     """The EAP TLS context of a child realm (eap_ssl_init()); the default realm sets PARENT_CIPHER."""
 
@@ -95,3 +160,12 @@ class EapTlsCiphers(EapTlsTestCase):
 class EapTlsCiphersOfTheParentRealm(EapTlsCiphers):
     def test_child_realm_takes_the_cipher_list_of_its_parent(self):
         self.assertEqual(self.cipher(OTHER_CIPHER + ":" + PARENT_CIPHER), PARENT_CIPHER)
+
+
+class EapTlsCiphersOfTheChildRealm(EapTlsCiphers):
+    """A child realm with a list of its own: its EAP TLS context has this list (also before 815)."""
+
+    POLICY = EapTlsCiphers.POLICY.replace("\trealm child {\n", "\trealm child {\n" + lists(OTHER_CIPHER, indent="\t\t"), 1)
+
+    def test_child_realm_list(self):
+        self.assertEqual(self.cipher(PARENT_CIPHER + ":" + OTHER_CIPHER), OTHER_CIPHER)

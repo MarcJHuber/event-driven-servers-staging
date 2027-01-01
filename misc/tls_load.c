@@ -91,6 +91,23 @@ static int use_certificate_of(SSL_CTX *ctx, SSL_CTX *src)
 #endif
 }
 
+// the CAs of src, for a context without a CA file of its own
+static int use_cas_of(SSL_CTX *ctx, SSL_CTX *src)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(src);
+    STACK_OF(X509_NAME) *names = SSL_CTX_get_client_CA_list(src);
+    if (!X509_STORE_up_ref(store))
+	return 0;
+    SSL_CTX_set_cert_store(ctx, store);
+    if (!names)
+	return 1;
+    STACK_OF(X509_NAME) *copy = SSL_dup_CA_list(names);
+    if (!copy)
+	return 0;
+    SSL_CTX_set_client_CA_list(ctx, copy);
+    return 1;
+}
+
 // The CA, key, certificate and chain of f into ctx, in this order, then the key check. A value that hooks->is_uri()
 // takes goes to the hook of its step. err() gets the message of an error. 0, or -1 after an error.
 int tls_ctx_load(SSL_CTX *ctx, const struct tls_files *f, const struct tls_load_hooks *hooks, void *hook_arg,
@@ -112,7 +129,9 @@ int tls_ctx_load(SSL_CTX *ctx, const struct tls_files *f, const struct tls_load_
 	SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(f->cafile)); // mTLS
 
     if (from && !use_certificate_of(ctx, from->ctx))
-	TLS_FAIL("tls ca-file: the certificate of realm %s: %s", from->name, tls_error());
+	TLS_FAIL("%s: the certificate of realm %s: %s", f->cafile ? "tls ca-file" : "tls ciphers", from->name, tls_error());
+    if (from && !f->cafile && !use_cas_of(ctx, from->ca_ctx))
+	TLS_FAIL("tls ciphers: the CAs of realm %s: %s", from->ca_name, tls_error());
 
     // Key; without "tls key-file", the parser copies the "tls cert-file" value to f->key
     const char *key_directive = !f->key || (f->cert && !strcmp(f->key, f->cert)) ? "tls cert-file" : "tls key-file";

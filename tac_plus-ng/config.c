@@ -522,7 +522,10 @@ void complete_realm(tac_realm *r)
     }
     // a "tls ca-file" of its own: contexts of its own, with the certificate of the parent
     int own_ca = !has_key && !r->tls_failed && r->tls_cafile && rp && rp->tls && rp->dtls;
-    if ((has_key || own_ca) && !r->tls) {	// the DTLS context only after the TLS context, so an error is logged once
+    // cipher lists of its own: the same, with the CAs of the parent
+    int own_lists = !has_key && !r->tls_failed && rp && rp->tls && rp->dtls
+	&& (r->tls_ciphers != rp->tls_ciphers || r->tls_cipher_suites != rp->tls_cipher_suites);
+    if ((has_key || own_ca || own_lists) && !r->tls) {	// the DTLS context only after the TLS context, so an error is logged once
 	r->tls = ssl_init(r, 0, 0);
 	r->dtls = r->tls ? ssl_init(r, 1, 0) : NULL;
 	if (!r->dtls) {
@@ -8906,6 +8909,8 @@ static SSL_CTX *ssl_init(struct realm *r, int dtls, int use_tls_psk)
 		kr = kr->parent;
 	    from.ctx = dtls ? kr->dtls : kr->tls;
 	    from.name = kr->name.txt;
+	    from.ca_ctx = dtls ? r->parent->dtls : r->parent->tls;
+	    from.ca_name = r->parent->name.txt;
 	    fromp = &from;
 	}
 #if OPENSSL_VERSION_NUMBER >= 0x30000000
