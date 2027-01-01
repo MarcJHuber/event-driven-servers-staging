@@ -150,6 +150,14 @@ static void process_signals(void)
     sigprocmask(SIG_SETMASK, &master_set, NULL);
 }
 
+// The handlers run only in process_signals(), not in syslog() or malloc().
+static void block_signals(void)
+{
+    sigfillset(&master_set);
+    sigdelset(&master_set, SIGSEGV);
+    sigprocmask(SIG_SETMASK, &master_set, NULL);
+}
+
 #ifdef WITH_DNS
 struct io_dns_ctx *idc = NULL;
 radixtree_t *dns_tree_ptr_dynamic[2];
@@ -263,7 +271,8 @@ int main(int argc, char **argv, char **envp)
 	    r->caching_period = 0;
     }
 
-    signal(SIGTERM, die);
+    block_signals();		// before the handler
+    signal(SIGTERM, die);	// single process; setup_signals() replaces it in a worker
     signal(SIGPIPE, SIG_IGN);
 
     report(NULL, LOG_INFO, ~0, "Version " VERSION " initialized");
@@ -427,9 +436,6 @@ static void setup_signals()
     signal(SIGCHLD, SIG_IGN);
     signal(SIGHUP, catchhup);
     signal(SIGTERM, catchhup);
-    sigfillset(&master_set);
-    sigdelset(&master_set, SIGSEGV);
-    sigprocmask(SIG_SETMASK, &master_set, NULL);
 }
 
 static void accept_control_raw(int s, struct scm_data_accept *sd)

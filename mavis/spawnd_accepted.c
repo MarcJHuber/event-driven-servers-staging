@@ -393,7 +393,7 @@ void spawnd_accepted_next(struct spawnd_context *ctx)
 // The kernel can give a datagram of another client to the reply socket after spawnd read it; the worker gives it back.
 void spawnd_udp_return(struct scm_data_udpreturn *r)
 {
-    if (r->listener < 0 || r->listener >= spawnd_data.listeners_max || r->data_len < 1 || r->data_len > SCM_UDP_DATA_MAX
+    if (spawnd_data.listeners_closed || r->listener < 0 || r->listener >= spawnd_data.listeners_max || r->data_len < 1 || r->data_len > SCM_UDP_DATA_MAX
 	|| r->remote.sa.sa_family != r->local.sa.sa_family)
 	return;
     struct spawnd_context *ctx = spawnd_data.listener_arr[r->listener];
@@ -409,6 +409,8 @@ void spawnd_udp_return(struct scm_data_udpreturn *r)
 // can add a user itself (SCM_UDPUSER), so the count can be above the limit.
 void spawnd_users_limit(void)
 {
+    if (spawnd_data.listeners_closed)
+	return;
     if (common_data.users_cur < common_data.users_max_total) {
 	set_proctitle(ACCEPT);
 	return;
@@ -436,6 +438,22 @@ void spawnd_users_limit(void)
 	break;
     default:
 	;
+    }
+}
+
+void spawnd_close_listeners(void)
+{
+    spawnd_data.listeners_closed = 1;
+    for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	struct spawnd_context *ctx = spawnd_data.listener_arr[i];
+	io_sched_drop(common_data.io, ctx);	// spawnd_accepted() for the UDP queue, spawnd_bind_listener() for a retry
+	free_udp_queue(&ctx->udp_queue_start);
+	ctx->udp_queue_tail = &ctx->udp_queue_start;
+	ctx->udp_queue_len = 0;
+	if (ctx->fn > -1) {
+	    io_close(common_data.io, ctx->fn);
+	    ctx->fn = -1;
+	}
     }
 }
 

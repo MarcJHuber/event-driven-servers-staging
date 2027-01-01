@@ -74,12 +74,6 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 struct config config = { 0 };	/* configuration data */
 
-static void die(int signum)
-{
-    report(NULL, LOG_INFO, ~0, "Received signal %d, shutting down.", signum);
-    tac_exit(EX_OK);
-}
-
 #define DTLS_PENDING_SECONDS 5	// one HelloRetryRequest round trip, and two resends of the ClientHello (1 s, 2 s)
 #if defined(WITH_SSL) && defined(DTLS1_3_VERSION) && !defined(OPENSSL_IS_BORINGSSL)
 #define DTLS_PENDING		// a DTLS 1.3 handshake, or one of a ClientHello in fragments, waits for the ClientHello with the cookie in its worker
@@ -446,8 +440,7 @@ int main(int argc, char **argv, char **envp)
     if (common_data.parse_only)
 	tac_exit(EX_OK);
 
-    signal(SIGTERM, die);
-    signal(SIGPIPE, SIG_IGN);
+    setup_signals();
 
     if (common_data.debug & DEBUG_TACTRACE_FLAG)
 	fprintf(stderr, "Version: " VERSION "\n");
@@ -461,7 +454,6 @@ int main(int argc, char **argv, char **envp)
 
     setup_sig_segv(common_data.coredumpdir, common_data.gcorepath, common_data.debug_cmd);
 
-    setup_signals();
     if (common_data.singleprocess) {
 	common_data.scm_accept = accept_control_singleprocess;
 	common_data.scm_udpdata = accept_control_udp_singleprocess;
@@ -705,6 +697,9 @@ static void catchhup(int i __attribute__((unused)))
     if (ctx_spawnd) {
 	scm_send_dying(ctx_spawnd->sock);	// spawnd drops this worker and its users
 	retire_spawnd();
+    } else if (common_data.singleprocess) {	// spawnd in this process closes its listeners
+	struct scm_data sd = {.type = SCM_DYING };
+	common_data.scm_send_msg(-1, &sd, -1);
     }
     die_when_idle = -1;
     report(NULL, LOG_INFO, ~0, "SIGHUP: No longer accepting new connections.");
@@ -712,13 +707,14 @@ static void catchhup(int i __attribute__((unused)))
 
 static void setup_signals()
 {
+    // block first: the handlers run only in process_signals(), not in syslog() or malloc()
+    sigfillset(&master_set);
+    sigdelset(&master_set, SIGSEGV);
+    sigprocmask(SIG_SETMASK, &master_set, NULL);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
     signal(SIGHUP, catchhup);
     signal(SIGTERM, catchhup);
-    sigfillset(&master_set);
-    sigdelset(&master_set, SIGSEGV);
-    sigprocmask(SIG_SETMASK, &master_set, NULL);
 }
 
 static tac_realm *set_sd_realm(int, struct scm_data_accept_ext *);
