@@ -148,6 +148,89 @@ class TlsCiphersOfTheChildRealm(CipherLogins, TlsTestCase):
         self.assertIn('realm lists: tls ciphers "NOSUCHCIPHER": SSL_CTX_set_cipher_list: ', out)
 
 
+class TlsCiphersBelowACaFileRealm(CipherLogins, TlsTestCase):
+    """A realm with only lists of its own below a realm with only a "tls ca-file": the CAs of that file apply."""
+
+    LISTEN = {"inner": "tls = yes aaa.protocol = radius.tls realm = inner"}
+    BODY = None
+
+    def test_cas_of_the_parent_context(self):
+        other = tls.CA(type(self).__name__ + "-other-ca")
+        self.addCleanup(other.remove)
+        cert = other.issue("certnas", "/CN=certnas.tactest")
+        d = self.start_daemon(TLS_REALM % self.paths + RADIUS_DEVICES + RADSEC + '\trealm cafile {\n\t\ttls ca-file = "%s"\n' % other.cert
+                              + "\t\trealm inner {\n" + lists(OTHER_CIPHER, indent="\t\t\t") + "\t\t}\n\t}\n", listen=self.LISTEN)
+
+        def login(client, cipher):
+            ctx = self.ca.context(client, minimum=ssl.TLSVersion.TLSv1_2, maximum=ssl.TLSVersion.TLSv1_2, ciphers=cipher)
+            return self.radius("radsec", daemon=d, listener="inner", tls=ctx, timeout=5.0).access_request(
+                "alice", "alicepw").code_name == "Access-Accept"
+        self.assertTrue(login(cert, OTHER_CIPHER))
+        self.assertRefused(lambda: login(cert, PARENT_CIPHER), login=lambda ok: ok)
+        self.assertRefused(lambda: login(self.certs["certnas"], OTHER_CIPHER), login=lambda ok: ok)
+
+
+class TlsCipherSuitesOfAnSniRealm(TlsTestCase):
+    """A realm that SNI selects applies its "tls cipher-suites", also after a HelloRetryRequest.
+
+    OpenSSL selects the TLS 1.3 suite before sni_cb(), and again for the
+    second ClientHello, then from the SSL_CTX of the SNI realm: a
+    different suite ended the handshake (illegal_parameter). lists has only
+    lists of its own, cert a certificate of its own. With "-groups
+    ffdhe2048:X25519", OpenSSL 3.5 and later ask for X25519
+    (HelloRetryRequest); the test counts the ClientHello messages.
+    """
+
+    UDP = True
+    LISTEN = {"tls": "tls = yes", "dtls": "protocol = UDP tls = yes aaa.protocol = radius.dtls"}
+    SNI_REALM = '\t\ttls cipher-suites = "TLS_CHACHA20_POLY1305_SHA256"\n'
+    BODY = (TLS_REALM + '\ttls sni required = yes\n\ttls sni = other.tactest\n' + RADIUS_DEVICES + RADSEC
+            + "\trealm lists {\n\t\ttls sni = lists.tactest\n" + SNI_REALM + "\t}\n"
+            + "\trealm cert {\n\t\ttls sni = cert.tactest\n" + TLS_REALM.replace("\t", "\t\t") + SNI_REALM + "\t}\n")
+
+    def login(self, name, suites, groups="X25519", msgfile=os.devnull):
+        crt, key = self.certs["certnas"]
+        sock = tls.SClientSocket((self.daemon.address, self.daemon.ports["tls"]),
+                                 ["-tls1_3", "-ciphersuites", suites, "-groups", groups, "-cert", crt, "-key", key,
+                                  "-CAfile", self.ca.cert, "-servername", name, "-msg", "-msgfile", msgfile], timeout=10.0)
+        return self.connect(sock=sock, timeout=10.0).pap("alice", "alicepw").ok
+
+    def test_suites_of_the_sni_realm(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        msgfile = os.path.join(tmp.name, "msg")
+        no_hrr = []
+        for name in ("lists.tactest", "cert.tactest"):
+            for groups in ("X25519", "ffdhe2048:X25519"):
+                with self.subTest(name=name, groups=groups):
+                    self.assertTrue(self.login(name, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", groups, msgfile))
+                    with open(msgfile) as f:
+                        if groups != "X25519" and f.read().count(", ClientHello") != 2:
+                            no_hrr.append(name)
+                with self.subTest(name=name, groups=groups, offer="AES256 only"):
+                    self.assertRefused(lambda: self.login(name, "TLS_AES_256_GCM_SHA384", groups), login=lambda ok: ok)
+        with self.subTest(name="other.tactest"):
+            self.assertTrue(self.login("other.tactest", "TLS_AES_256_GCM_SHA384", "ffdhe2048:X25519"))
+        if no_hrr:
+            self.skipTest("no HelloRetryRequest for %s (OpenSSL before 3.5): the checks ran without it" % ", ".join(no_hrr))
+
+    @unittest.skipUnless("dtls1.3" in features(), "needs DTLS 1.3 (OpenSSL 4.1)")
+    def test_dtls13_suites_of_the_sni_realm(self):
+        """Each DTLS 1.3 handshake of a new client has a HelloRetryRequest with the cookie."""
+        if not tls.dtls_client_available("-dtls1_3"):
+            self.skipTest("openssl s_client has no -dtls1_3")
+        for suites, ok in (("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", True), ("TLS_AES_256_GCM_SHA384", False)):
+            with self.subTest(suites=suites):
+                sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                                      timeout=5.0, version="-dtls1_3", options=["-ciphersuites", suites, "-servername", "lists.tactest"])
+                try:
+                    got = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=5.0).access_request(
+                        "alice", "alicepw").code_name == "Access-Accept"
+                except (ConnectionError, TimeoutError, radius.ProtocolError):
+                    got = False
+                self.assertEqual(got, ok)
+
+
 class EapTlsCiphers(EapTlsTestCase):
     """The EAP TLS context of a child realm (eap_ssl_init()); the default realm sets PARENT_CIPHER."""
 

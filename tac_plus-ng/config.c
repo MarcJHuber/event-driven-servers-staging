@@ -8776,6 +8776,14 @@ static int alpn_missing(struct context *ctx, int *al)
 
 #endif
 
+// the SSL_CTX for realm r after SNI selected it, NULL for a realm with a TLS setup error
+static SSL_CTX *sni_ssl_ctx(tac_realm *r, int udp)
+{
+    while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
+	r = r->parent;
+    return r ? (udp ? r->dtls : r->tls) : NULL;	// the DTLS SSL_CTX has the cookie callbacks
+}
+
 static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -8791,9 +8799,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 	*al = SSL_AD_PROTOCOL_VERSION;
 	return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
-    while (r && !r->tls && !r->tls_failed)	// a realm with a TLS setup error refuses TLS
-	r = r->parent;
-    SSL_CTX *sni_ctx = r ? (ctx->udp ? r->dtls : r->tls) : NULL;	// the DTLS SSL_CTX has the cookie callbacks
+    SSL_CTX *sni_ctx = sni_ssl_ctx(r, ctx->udp);
     if (!sni_ctx || !SSL_set_SSL_CTX(ssl, sni_ctx))
 	goto fatal;
 
@@ -8818,7 +8824,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 }
 
 #if !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)
-// OpenSSL selects the version before sni_cb(), so select the SNI realm and apply its minimum here.
+// OpenSSL selects the version and the TLS 1.3 cipher suite before sni_cb(), so select the SNI realm, its SSL_CTX and its minimum here.
 static int client_hello_cb(SSL *ssl, int *al, void *arg)
 {
     struct context *ctx = SSL_get_app_data(ssl);
@@ -8829,7 +8835,7 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
 	SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) ? BISTATE_YES : BISTATE_NO;
     if (!arg)
 	return alpn_missing(ctx, al) ? SSL_CLIENT_HELLO_ERROR : SSL_CLIENT_HELLO_SUCCESS;
-    if (ctx->udp || !SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
+    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &ext_len))
 	return SSL_CLIENT_HELLO_SUCCESS;
     // RFC 6066 section 3: one host_name entry, as OpenSSL accepts it. sni_cb() refuses the others.
     if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
@@ -8839,6 +8845,14 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
     if (!r)
 	return SSL_CLIENT_HELLO_SUCCESS;
     ctx->realm = r;		// a refused version is logged in this realm
+    // the TLS 1.3 suite must come from the SSL_CTX that sni_cb() sets: after a HelloRetryRequest, OpenSSL checks it against that one
+    SSL_CTX *sni_ctx = sni_ssl_ctx(r, ctx->udp);
+    if (sni_ctx && !SSL_set_SSL_CTX(ssl, sni_ctx)) {
+	*al = SSL_AD_INTERNAL_ERROR;
+	return SSL_CLIENT_HELLO_ERROR;
+    }
+    if (ctx->udp)		// DTLS: the versions of the listener apply
+	return SSL_CLIENT_HELLO_SUCCESS;
     if (!SSL_set_min_proto_version(ssl, tls_lowest_version(ctx, r))) {
 	*al = SSL_AD_INTERNAL_ERROR;
 	return SSL_CLIENT_HELLO_ERROR;
