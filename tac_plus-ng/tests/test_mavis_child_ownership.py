@@ -984,6 +984,7 @@ class LogPipeRounds:
 
     def rounds(self, d, accounting):
         path = os.path.join(d.tmp, "reader.pids")
+        log = os.path.join(d.tmp, "piped.log")
         seen, worst = 0, 0
         c = self.connect(d)
         self.addCleanup(c.close)
@@ -993,15 +994,26 @@ class LogPipeRounds:
                 # a record makes the worker see the end of the pipe and start the next command
                 accounting(c, n)
                 pids = open(path).read().split() if os.path.exists(path) else []
-                if len(pids) > seen:
+                logged = os.path.exists(log) and "round%d" % n in open(log).read()
+                # the kill only after the command wrote a record of this round: a record in the pipe goes with it
+                if len(pids) > seen and logged:
                     break
-                self.assertLess(time.monotonic(), deadline, "no new log pipe command in round %d: %s" % (n, pids))
+                self.assertLess(time.monotonic(), deadline, "no new log pipe command with a record of round %d: %s, "
+                                "logged %s" % (n, pids, logged))
                 time.sleep(0.1)
             seen = len(pids)
-            os.kill(int(pids[-1]), signal.SIGKILL)
-            time.sleep(0.2)
+            reader = int(pids[-1])
             (worker,) = d.workers()
-            worst = max(worst, len(zombies(worker)))
+            os.kill(reader, signal.SIGKILL)
+            # count when the command ended: it is a zombie of the worker, or the worker reaped it
+            deadline = time.monotonic() + 10
+            while True:
+                found = zombies(worker)
+                if reader in found or reader not in children(worker):
+                    break
+                self.assertLess(time.monotonic(), deadline, "pid %d did not end" % reader)
+                time.sleep(0.01)
+            worst = max(worst, len(found))
         return worst
 
 
@@ -1035,7 +1047,8 @@ class LogPipeZombies(LogPipeRounds, DaemonTestCase):
 @unittest.skipUnless(LINUX, "the zombies through /proc")
 @unittest.skipUnless(TAC_PLUS, "no tac_plus")
 class TacPlusLogPipe(LogPipeRounds, DaemonTestCase):
-    """tac_plus: a log pipe command that ends again and again starts again, and its zombies stay bounded."""
+    """tac_plus: a log pipe command that ends again and again starts again and gets the next records, and its zombies
+    stay bounded."""
 
     CONFIG = None
     PROGRAM = "tac_plus"
@@ -1047,8 +1060,6 @@ class TacPlusLogPipe(LogPipeRounds, DaemonTestCase):
 	accounting log = "|echo $$$$ >> '$tmp/reader.pids'; exec cat >> '$tmp/piped.log'"
 """, check=False)
         self.assertLessEqual(self.rounds(d, lambda c, n: c.acct("alice", ["service=shell", "cmd=round%d" % n])), 2)
-        with open(os.path.join(d.tmp, "piped.log")) as f:
-            self.assertIn("round0", f.read())
 
 
 # argv: <d>. The child of mavisd: it writes <d>/pid.<pid>, answers one request, closes stdout and exits 0.5 s later, so
