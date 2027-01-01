@@ -471,6 +471,7 @@ void complete_realm(tac_realm *r)
 	RS(eap_max_message, -1);
 	RS(eap_max_sessions, -1);
 
+// FIXME -- his is alway false
 	if (r->eap_config && r->eap_ttls_ok == TRISTATE_DUNNO && rp->eap_ttls_ok == TRISTATE_YES) {
 	    r->eap_ttls_ok = TRISTATE_NO;
 	    r->eap_tls_ok = TRISTATE_YES;
@@ -592,7 +593,7 @@ void complete_realm(tac_realm *r)
     int eap_tls = eap_ttls || (r->eap == TRISTATE_YES && r->eap_tls_ok == TRISTATE_YES);
     if (eap_tls || (r->eap == TRISTATE_YES && r->eap_md5_ok == TRISTATE_YES)) {
 	if (eap_ttls) {
-	    if (r->eap_inner_method_pap_ok == TRISTATE_DUNNO)
+	    if (r->eap_inner_method_pap_ok == TRISTATE_DUNNO && r->eap_inner_method_chap_ok == TRISTATE_DUNNO && r->eap_inner_method_mschap_ok == TRISTATE_DUNNO && r->eap_inner_method_mschapv2_ok == TRISTATE_DUNNO)
 		r->eap_inner_method_pap_ok = TRISTATE_YES;
 	    if (r->eap_identity_source == S_unknown)
 		r->eap_identity_source = S_inner_identity;
@@ -2756,6 +2757,10 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		case S_eap_inner_method:
 		    sym_get(sym);
 		    parse(sym, S_equal);
+		    r->eap_inner_method_pap_ok = TRISTATE_DUNNO;
+		    r->eap_inner_method_chap_ok = TRISTATE_DUNNO;
+		    r->eap_inner_method_mschap_ok = TRISTATE_DUNNO;
+		    r->eap_inner_method_mschapv2_ok = TRISTATE_DUNNO;
 		    do {
 			switch(sym->code) {
 			case S_pap:

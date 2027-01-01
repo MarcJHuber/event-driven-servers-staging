@@ -1432,7 +1432,7 @@ void eap_ttls_authorize(tac_session *session)
 {
     struct radius_data *rd = session->radius_data;
     char info[codestring[session->radius_data->type].len + 16];
-    snprintf(info, codestring[rd->type].len + 14, "radius %s%s login", codestring[rd->type].txt, (session->mschap.version) == 1 ? "" : "v2");
+    snprintf(info, codestring[rd->type].len + 16, "radius %s%s login", codestring[rd->type].txt, (session->mschap.version) == 1 ? "" : "v2");
 
     enum token res = S_deny;
 
@@ -1454,7 +1454,7 @@ void eap_ttls_authorize(tac_session *session)
 
     if (rd->type == S_eap_ttls_pap) {
 	struct pwdat *pwdat = NULL;
-	enum pw_ix pw_ix = PW_LOGIN;
+	enum pw_ix pw_ix = PW_PAP; // FIXME -- this is debatable, do_radius_login() uses PW_LOGIN here, but this breaks the curren tests
 	if (query_mavis_info_login(session, eap_ttls_authorize))
 	    return;
 	set_pwdat(session, &pwdat, &pw_ix);

@@ -2325,7 +2325,7 @@ static void eap_ttls_phase2_fail(tac_session *session, struct eap_session *es,
  * EAP-Success with the profile AVPs. Never log AVP data: the User-Password is
  * cleartext inside TLS.
  */
-static void eap_ttls_phase2_request_final(tac_session *session);
+static void eap_ttls_authorize_final(tac_session *session);
 
 static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es,
 				    const struct eap_parsed *parsed)
@@ -2592,24 +2592,34 @@ static void eap_ttls_phase2_request(tac_session *session, struct eap_session *es
 	memcpy(session->eap.state, es->state, es->state_len);
 	session->eap.state_len = es->state_len;
 	session->eap.identifier = parsed->identifier;
-	session->resumefn = eap_ttls_phase2_request_final;
+	session->resumefn = eap_ttls_authorize_final;
 	eap_ttls_authorize(session);
     }
 }
 
-static void eap_ttls_phase2_request_final(tac_session *session)
+static void eap_ttls_authorize_final(tac_session *session)
 {
     struct eap_session *es = eap_lookup(session, session->eap.state, session->eap.state_len);
-    int res = session->mavisauth_res;
-    if (res != S_permit) {
+    u_char identifier = session->eap.identifier;
+
+    if (!es) {
+	report(session, LOG_WARNING, ~0, "EAP: the EAP session ended before the authorization completed");
+	if (session->radius_data)
+	    session->radius_data->data_len = 0;	// the profile attributes must not go with the Access-Reject
+	eap_send_failure(session, NULL, identifier);
+	return;
+    }
+
+    es->flags &= ~EAP_F_AUTHZ_PENDING;
+    if (session->mavisauth_res != S_permit) {
 	char info[80];
 	snprintf(info, sizeof(info), "inner %s authorization denied", codestring[session->radius_data->type].txt);
-	eap_ttls_phase2_fail(session, es, session->eap.identifier, info);
+	eap_ttls_phase2_fail(session, es, identifier, info);
 	return;
     }
 
     if (!eap_cache_profile_attrs(es, session)) {	// a retransmission would get an Access-Accept without them
-	eap_ttls_phase2_fail(session, es, session->eap.identifier,
+	eap_ttls_phase2_fail(session, es, identifier,
 			     "out of memory caching Access-Accept profile attributes");
 	return;
     }
@@ -2626,14 +2636,14 @@ static void eap_ttls_phase2_request_final(tac_session *session)
 	    session->radius_data->data_len = 0;
 	es->flags |= EAP_F_FAILED;
 	eap_ttls_avp_reset(es);
-	eap_send_failure(session, es, session->eap.identifier);
+	eap_send_failure(session, es, identifier);
 	return;
     }
 #endif
     es->flags |= EAP_F_COMPLETED;
     es->expires = io_now.tv_sec + EAP_COMPLETED_GRACE;
     eap_ttls_avp_reset(es);
-    eap_send_success(session, es, session->eap.identifier);
+    eap_send_success(session, es, identifier);
 }
 
 /*
