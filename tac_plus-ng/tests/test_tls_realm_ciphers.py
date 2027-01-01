@@ -373,6 +373,9 @@ class TlsStartWarnings(TlsTestCase):
         tls_realm = TLS_REALM % self.paths
         for body, warning in (
                 (tls_realm + "\trealm mid {\n\t\trealm child {\n\t\t\ttls verify-depth = 0\n\t\t}\n\t}\n", "realm child: " + NO_DEPTH + "default"),
+                # the same depth as the parent, but not the depth of the contexts
+                (tls_realm + "\ttls verify-depth = 3\n\trealm child {\n\t\ttls verify-depth = 0\n"
+                 "\t\trealm grandchild {\n\t\t\ttls verify-depth = 0\n\t\t}\n\t}\n", "realm grandchild: " + NO_DEPTH + "default"),
                 (tls_realm + "\ttls verify-depth = 0\n\trealm child {\n\t}\n", None),
                 (tls_realm + "\trealm child {\n" + tls_realm + "\t\ttls verify-depth = 0\n\t}\n", None),
                 (tls_realm + '\trealm child {\n\t\ttls ca-file = "%s"\n\t\ttls verify-depth = 0\n\t}\n' % self.ca.cert, None),

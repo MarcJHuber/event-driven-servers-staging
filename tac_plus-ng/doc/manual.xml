@@ -2546,7 +2546,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>depth</emphasis>
             </para>
             <para>Sets TLS verification depth.</para>
-            <para>A realm that uses the TLS contexts of its parent (see <literal>tls ciphers</literal>) cannot apply a <literal>tls verify-depth</literal> of its own. For such a realm, the daemon logs a warning at start, and <literal>-P</literal> prints it, for example <literal>realm lab: "tls verify-depth" has no effect: the realm uses the TLS contexts of realm default</literal>.</para>
+            <para>A realm that uses the TLS contexts of its parent (see <literal>tls ciphers</literal>) cannot apply a <literal>tls verify-depth</literal> of its own. The contexts have the depth of the realm that made them. If the depth of such a realm is a different value, the daemon logs a warning at start, and <literal>-P</literal> prints it, for example <literal>realm lab: "tls verify-depth" has no effect: the realm uses the TLS contexts of realm default</literal>.</para>
           </listitem>
           <listitem>
             <para>

@@ -8892,12 +8892,13 @@ static void tls_settings_warnings(tac_realm *r)
 			     common_data.conffile, r->name.txt, from->name.txt);
     }
 #endif
-    if (r->parent && r->tls && r->tls == r->parent->tls && r->tls_verify_depth != r->parent->tls_verify_depth) {
+    if (r->parent && r->tls && r->tls == r->parent->tls) {
 	tac_realm *owner = r->parent;	// the realm that made the contexts
 	while (owner->parent && owner->parent->tls == owner->tls)
 	    owner = owner->parent;
-	report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls verify-depth\" has no effect: the realm uses the TLS contexts of realm %s",
-			 common_data.conffile, r->name.txt, owner->name.txt);
+	if (r->tls_verify_depth != owner->tls_verify_depth)	// ssl_init() applied the depth of owner
+	    report_cfg_error(LOG_WARNING, ~0, "%s: realm %s: \"tls verify-depth\" has no effect: the realm uses the TLS contexts of realm %s",
+			     common_data.conffile, r->name.txt, owner->name.txt);
     }
 }
 
