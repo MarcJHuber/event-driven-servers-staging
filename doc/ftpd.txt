@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: e4166820b883fca12fdd0c0bba54979880ce2962 $
+   $Id: 0cf576b2744094436b1f4026f693e367ece9b7b4 $
      __________________________________________________________
 
    Table of Contents
@@ -15,7 +15,8 @@ Marc Huber
 
         3.1. Command line syntax
         3.2. Signals
-        3.3. Event mechanism selection
+        3.3. User and group ids
+        3.4. Event mechanism selection
 
    4. Configuration directives
 
@@ -103,18 +104,25 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
    Various SITE commands are available:
 
      * SITE CHMOD changes permission modes.
-     * SITE GROUP may be used to switch to another group id.
+     * SITE GROUP may be used to switch to another group id of the
+       session. The group id 0 is not permitted.
      * SITE GROUPS displays the available group ids in wu-ftpd
        style.
      * SITE ID displays both user id and the available group ids.
      * SITE IDLE displays or changes the idle timeout.
-     * SITE UMASK displays or changes the current umask.
+     * SITE UMASK displays or changes the current umask. The
+       change applies until the end of the login. After REIN, the
+       next login gets the umask of its MAVIS answer or of the
+       configuration.
      * SITE CHECKMETHOD selects a checksum method (either CRC or
        MD5), as does OPTS HASH.
      * SITE CHECKSUM calculates and displays checksum values, as
-       does HASH. The RANG command for specifying byte ranges is
-       supported. wu-ftpd-like file conversions for .md5 and .crc
-       are implemented.
+       does HASH. HASH needs a login. Before USER, the reply is
+       530. Between USER and PASS, the reply is 502. Before the
+       login, HELP does not show HASH. FEAT shows it. The RANG
+       command for specifying byte ranges is supported.
+       wu-ftpd-like file conversions for .md5 and .crc are
+       implemented.
      * SITE HTPWD may be useful for maintaining .htpasswd
        compliant password files.
      * SITE HELP or SITE HELP COMMAND display information about
@@ -174,7 +182,68 @@ ftpd [ -P ] [ -d level ]  [ -i child_id ] configuration-file [ id ]
        to serve the existing connections and terminate when idle.
      __________________________________________________________
 
-3.3. Event mechanism selection
+3.3. User and group ids
+
+   One ftpd process serves many sessions. Before each command of a
+   logged-in session, the process sets its effective user id,
+   group id and supplementary groups to those of the session. It
+   does this also before each part of a directory listing and
+   before each write of upload data.
+
+   The MAVIS answer gives the ids: UID, GID and the optional GIDS
+   list. The login is refused (530) if the user id or the group id
+   is 0, is not a decimal number, or is too large. The largest
+   value of the id type (-1, 4294967295 on most systems) is too
+   large. The login is also refused if an entry of GIDS is not a
+   decimal number or is too large, or if GIDS has more entries
+   than the system permits. Blanks before and after a number are
+   permitted. The group 0 is permitted in GIDS. Without GIDS, or
+   with an empty GIDS, the session has no supplementary groups.
+
+   A HOME without a leading / starts at the root directory of the
+   session.
+
+   Only a process with the effective user id 0 can set the ids. A
+   process that cannot set them accepts only a login with its own
+   user id, group id and groups. This is a process of another
+   user, or a process with the effective user id 0 in a user
+   namespace that does not permit setgroups(2). The process writes
+   a log message at start and at each refused login. A process
+   with the effective user id 0 in such a namespace refuses every
+   login, because the user id 0 is not permitted for a session.
+
+   If the process cannot set the ids of a login, the login is
+   refused (530). If it cannot set the group that SITE GROUP
+   selects, the command fails (550). If it cannot set the ids of a
+   session again, or its own ids, it writes a log message and
+   stops. Its other sessions end. The master process starts a new
+   process for new connections. In single-process mode, the daemon
+   stops.
+
+   Some steps use the ids of the process at its start: the bind of
+   an active data connection to the port below 1024, the quota
+   file, the banner and goodbye files before the login, and the
+   directory of tls ca-path in a TLS handshake. A process that can
+   set ids uses no supplementary groups for these steps. A process
+   that cannot set ids keeps the groups that it had at its start.
+   Keep these files in directories that users cannot write.
+
+   An anonymous upload creates the file or the directory with the
+   ids of the owner of the upload directory. An upload directory
+   that belongs to the user id 0 is refused (550, log message),
+   and its Perm fact has no c and no m. The group id 0 is
+   permitted. If the process cannot set the ids of the owner, the
+   command fails (550). A process that cannot set ids accepts only
+   upload directories with its own user id and group id.
+
+   MFF changes UNIX.group and UNIX.mode only on a file of the
+   session user. It changes UNIX.group with the ids of the
+   session. The reply is 550 if the process cannot open such a
+   file (for example, a file with the mode 0200), or if the change
+   fails.
+     __________________________________________________________
+
+3.4. Event mechanism selection
 
    Several level-triggered event mechanisms are supported. By
    default, the one best suited for your operating system will be
@@ -677,6 +746,17 @@ rewrite "^/tmp/test/(..)$"      "/tmp/test"
 rewrite "^/tmp/test/../.*$"     "$0"                     L
 rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
 rewrite "^/tmp/test123"         "$0"                     R
+
+   For the Perm facts c and m of a directory entry other than .,
+   MLSD applies the rules to the listed directory (the path after
+   the rules) and the name of the entry. If the path of the listed
+   directory is absolute, this is the path that the name gets
+   after CWD into the directory. Thus a rule that matches its own
+   result applies again to the path of the entry, as it does for
+   MLST of the name after CWD. If the rules change the path of the
+   entry to a relative path, the entry gets no c and no m, because
+   a relative path has no fixed start directory. The entry . gets
+   the facts of MLST of the listed directory.
      __________________________________________________________
 
 4.4. TLS support
@@ -728,8 +808,17 @@ rewrite "^/tmp/test123"         "$0"                     R
 
 5. Wildcard patterns
 
-   Limited file name globbing for the LIST and NLST commands is
-   implemented for files in the current working directory.
+   Limited file name globbing for the LIST, NLST and STAT commands
+   is implemented for files in the current working directory.
+
+   An argument that names a file or a directory lists that object,
+   also if the name looks like a pattern or an option. Else, an
+   argument without a / is a pattern, or for LIST and NLST an
+   option if it starts with -. A pattern selects entries of the
+   directory that LIST without an argument lists, after the
+   rewrite rules. An option lists that directory, and NLST keeps
+   its format and the nlst = files-only setting. The command rules
+   must permit the argument and that directory.
 
    Recognized glob patterns are:
 
