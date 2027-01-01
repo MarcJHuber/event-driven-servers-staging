@@ -2,8 +2,8 @@
 
 mavis_drop_in() sends SIGTERM to each child that runs, also to one that closed stdout. No signal of a module goes to a
 process that took the pid of an ended child. The module reads the stderr pipe of a child to its end. The zombie children
-of a host stay bounded when back-ends or log pipe commands end again and again. mavisd takes SIGTERM only between the
-callbacks of its event loop.
+of a host stay bounded when back-ends or log pipe commands end again and again. mavisd reaps its ended back-ends, and
+at SIGTERM it ends its back-end, also during a request.
 """
 
 import ctypes
@@ -20,10 +20,10 @@ import unittest
 
 import tactest
 from tactest import LINUX, DaemonTestCase, Syslog, config, needs_syslog, prefix, run_in_namespace, syslog_outside
-from tactest.daemon import STOP_TIMEOUT, children, proc_stat, sanitizer_env, sanitizers
+from tactest.daemon import STOP_TIMEOUT, children, proc_stat, sanitizer_env, sanitizers, signal_masks
 from test_mavis import BACKEND, PERMIT
 from test_mavis_backend_fds import HAS_MT
-from test_mavis_backend_lifecycle import ROOT_PID_NAMESPACE, UNSHARE_ROOT_PID
+from test_mavis_backend_lifecycle import ROOT_PID_NAMESPACE, UNSHARE_ROOT_PID, cpu_ticks
 from test_tac_plus import TAC_PLUS
 
 MT_ONLY = unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
@@ -838,8 +838,7 @@ class MavisdTerm(DaemonTestCase):
         return s
 
     def test_sigterm(self):
-        """mavisd ends with exit code 0 less than 2.5 s after SIGTERM and sends SIGTERM to its back-end. The test does
-        not check when the handler runs (see test_sigterm_during_a_request)."""
+        """mavisd ends with exit code 0 less than 2.5 s after SIGTERM and sends SIGTERM to its back-end."""
         p, work, path, child = self.mavisd(MAVISD_BACKEND)
         self.assertIn(b"\n6 ACK\n", b"\n" + self.request(path).recv(65536))
         # with SIGCHLD ignored, the kernel reaps the back-end at its end, and its pid can go to another process
@@ -1085,11 +1084,28 @@ class MavisdZombie(DaemonTestCase):
     def test_ended_child_is_reaped_without_a_request(self):
         p, work, path, child = self.mavisd(MAVISD_ONE_SHOT_BACKEND)
         self.assertIn(b"\n6 ACK\n", b"\n" + self.request(path).recv(65536))
+        busy = cpu_ticks(p.pid)
         time.sleep(3)
         state = proc_stat(child)
+        busy = cpu_ticks(p.pid) - busy
+        # the back-end of the next request: a reap timer that runs only once leaves it a zombie
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind(path + "client2")
+        s.settimeout(10)
+        s.sendto(b"0 TACPLUS\n3 ts\n21 serial2\n4 alice\n8 pw\n49 AUTH\n", path + "sock")
+        self.assertIn(b"\n6 ACK\n", b"\n" + s.recv(65536))
+        (second,) = [int(n[4:]) for n in os.listdir(work) if n.startswith("pid.") and int(n[4:]) != child]
+        deadline = time.monotonic() + 10
+        while proc_stat(second) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        second_state = proc_stat(second)
         p.terminate()
         self.assertEqual(p.wait(10), 0)
         self.assertIsNone(state, "the ended back-end is still a zombie 3 s after its answer")
+        self.assertIsNone(second_state, "the second back-end is still there 10 s after its answer")
+        # a reap timer without a renew runs again at once: mavisd then uses its CPU without a request
+        self.assertLess(busy, os.sysconf("SC_CLK_TCK") // 2, "CPU time of mavisd in 3 s without a request (ticks)")
 
 
 if __name__ == "__main__":
