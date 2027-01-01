@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 680b19b72d8a87cd56e55bbdad1c1a9754bc2552 $
+   $Id: 27738e9c240ad5a1355144ce2507c1aa969487ca $
      __________________________________________________________
 
    Table of Contents
@@ -2385,8 +2385,10 @@ mavis format custom_0 = "${server.address} ${server.port}"
        connection and logs cert issuer name not printable. If the
        file exists, the daemon refuses the connection and logs
        peer cert revoked. The worker processes must have search
-       access to the directories. The daemon also does this check
-       for each CA certificate that the client sends with its
+       access to the directories. An error other than a missing
+       file refuses the certificate: the daemon logs the error and
+       crl-dir lookup failed. The daemon also does this check for
+       each CA certificate that the client sends with its
        certificate (ca cert revoked), but not for the CAs from tls
        ca-file.
        mavis_tacplus-ng_crl.pl --update --basedir=directory
