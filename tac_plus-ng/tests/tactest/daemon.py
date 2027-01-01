@@ -1191,12 +1191,13 @@ def alive(pid, starttime=None):
 
 class Daemon:
     def __init__(self, body="", name="daemon", key=config.KEY, address="127.0.0.1",
-                 spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, listen=None,
+                 spawnd="", top="", template=config.BASE, suppressions=SUPPRESSIONS, udp=False, udp_options="", listen=None,
                  program="tac_plus-ng", debug=None, inherit=None, pass_fds=(), env=None, preexec_fn=None,
                  coredump=True, stdin=subprocess.DEVNULL, unterminated=()):
         """program: the daemon in sbin, tac_plus-ng or tac_plus (with template=config.TAC_PLUS).
 
         udp: also listen for RADIUS on a UDP port (udp_port) of the same address.
+        udp_options: more options of that listener, e.g. "aaa.protocol = radius.udp".
         inherit: with udp, a bound UDP socket that spawnd takes over as at a SIGHUP
         (SPAWND_LISTEN_FDS); udp_port is its port.
 
@@ -1223,6 +1224,7 @@ class Daemon:
         self.unterminated = frozenset(unterminated)
         self.debug = debug
         self.udp = udp
+        self.udp_options = udp_options
         self.udp_port = None
         self.inherit = inherit
         self.pass_fds = tuple(pass_fds)
@@ -1250,7 +1252,7 @@ class Daemon:
     def config_text(self):
         spawnd = self.spawnd
         if self.udp:
-            spawnd += "\tlisten { address = %s port = %d protocol = UDP }\n" % (self.address, self.udp_port)
+            spawnd += "\tlisten { address = %s port = %d protocol = UDP %s }\n" % (self.address, self.udp_port, self.udp_options)
         for name, options in self.listen.items():
             spawnd += "\tlisten { address = %s port = %d %s }\n" % (self.address, self.ports[name], options)
         text = config.render(self.template, tmp=self.tmp, address=self.address, port=self.port, key=self.key,

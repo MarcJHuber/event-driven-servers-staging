@@ -496,6 +496,7 @@ class DaemonTestCase(unittest.TestCase):
     SPAWND = ""
     TOP = ""
     UDP = False             # also listen for RADIUS over UDP
+    UDP_OPTIONS = ""        # more options of that listener
     TEMPLATE = config.BASE  # what surrounds CONFIG; sample.template() makes one of a shipped sample
     KEY = config.KEY        # key of the TACACS+ clients
     LISTEN = None           # more listeners, {name: options}; see Daemon
@@ -513,8 +514,8 @@ class DaemonTestCase(unittest.TestCase):
         if cls.CONFIG is None:
             return
         cls.daemon = Daemon(cls.CONFIG, name=cls.__name__, address=cls.ADDRESS, spawnd=cls.SPAWND, top=cls.TOP,
-                            udp=cls.UDP, listen=cls.LISTEN, program=cls.PROGRAM, template=cls.TEMPLATE,
-                            key=cls.KEY, unterminated=cls.UNTERMINATED)
+                            udp=cls.UDP, udp_options=cls.UDP_OPTIONS, listen=cls.LISTEN, program=cls.PROGRAM,
+                            template=cls.TEMPLATE, key=cls.KEY, unterminated=cls.UNTERMINATED)
         start = detect.Position(cls.daemon)
         try:
             cls.daemon.start()

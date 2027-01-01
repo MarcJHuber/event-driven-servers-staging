@@ -2117,34 +2117,18 @@ static int check_rpk(struct context *ctx, tac_host *h)
 
 #endif
 
-static tac_realm *set_sd_realm(int s __attribute__((unused)), struct scm_data_accept_ext *sd)
+static tac_realm *set_sd_realm(int s, struct scm_data_accept_ext *sd)
 {
-#ifdef VRF_BINDTODEVICE
+    // Reminder to myself:
+    //      sysctl -w net.ipv4.tcp_l3mdev_accept=1
+    // is the "vrf-also" variant in case the spawnd configuration wasn't adjusted to use VRFs.
     if (s > 0) {
-	// Reminder to myself:
-	//      sysctl -w net.ipv4.tcp_l3mdev_accept=1
-	// is the "vrf-also" variant in case the spawnd configuration wasn't adjusted to use VRFs.
-	socklen_t opt_len = sizeof(sd->vrf);
-	*sd->vrf = 0;
-	if (getsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, (u_char *) sd->vrf, &opt_len))
-	    report(NULL, LOG_ERR, ~0, "getsockopt(SO_BINDTODEVICE) failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
-	else if (opt_len > 0) {
-	    if (!sd->vrf[opt_len - 1])
-		opt_len--;
-	    sd->vrf_len = opt_len;
-	}
-    }
-#endif
-#ifdef VRF_RTABLE
-    if (s > 0) {
-	unsigned int opt;
-	socklen_t optlen = sizeof(opt);
-	if (getsockopt(s, SOL_SOCKET, SO_RTABLE, &opt, &optlen))
-	    report(NULL, LOG_ERR, ~0, "getsockopt(SO_RTABLE) failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
+	int len = socket_vrf(s, sd->vrf, sizeof(sd->vrf));
+	if (len < 0)
+	    report(NULL, LOG_ERR, ~0, "getsockopt() for the VRF failed at %s:%d: %s", __FILE__, __LINE__, strerror(errno));
 	else
-	    sd->vrf_len = snprintf(sd->vrf, sizeof(sd->vrf), "%u", opt);
+	    sd->vrf_len = len;
     }
-#endif
 
     tac_realm *r = config.default_realm;
 
@@ -3609,6 +3593,35 @@ static void udp_accept(int s, struct scm_data_accept_ext *sd_ext, tac_realm *r, 
     accept_control_common(s, sd_ext, NULL, b, first);
 }
 
+// The warning for a TCP (or SCTP) listener that can take TACACS+ and RADIUS because nothing limits it
+static void check_listener_protocols(struct scm_data_listener *l)
+{
+    if (l->sd.aaa_protocol != S_unknown || l->sd.socktype == SOCK_DGRAM || !rad_dict_initialized())
+	return;
+    struct scm_data_accept_ext sd_ext = {.sd = l->sd,.vrf_len = strnlen(l->vrf, sizeof(l->vrf)) };
+    memcpy(sd_ext.vrf, l->vrf, sd_ext.vrf_len);
+    tac_realm *r = set_sd_realm(-1, &sd_ext);
+    int plain = 1, tls = 0;
+#ifdef WITH_SSL
+    // as accept_control_common(): a TLS listener takes plain connections, and a plain listener TLS, by auto-detection only
+    int autodetect = tls_autodetect_on(r, l->sd.flags);
+    plain = !l->sd.tls_versions || autodetect;
+    tls = l->sd.tls_versions || autodetect;
+#endif
+    // not checked: TLS versions and certificates, and the settings of a device (bug compatibility, target-realm)
+    int tacacs = (plain && r->allowed_protocol_tacacs_tcp == TRISTATE_YES) || (tls && r->allowed_protocol_tacacs_tls == TRISTATE_YES);
+    int radius = (plain && r->allowed_protocol_radius_tcp == TRISTATE_YES) || (tls && r->allowed_protocol_radius_tls == TRISTATE_YES);
+    if (!tacacs || !radius)
+	return;
+    char buf[sizeof(l->sa)];
+    char *addr = su_ntoa(&l->sa, buf, sizeof(buf));
+    if (l->sa.sa.sa_family == AF_UNIX)
+	report(NULL, LOG_WARNING, ~0, "listener %s accepts TACACS+ and RADIUS; set \"aaa.protocol\" to limit it", addr ? addr : "-");
+    else
+	report(NULL, LOG_WARNING, ~0, "listener [%s]:%d accepts TACACS+ and RADIUS; set \"aaa.protocol\" to limit it", addr ? addr : "-",
+	       su_get_port(&l->sa));
+}
+
 static void accept_control(struct context *ctx, int cur)
 {
     int s = -1;
@@ -3616,6 +3629,7 @@ static void accept_control(struct context *ctx, int cur)
     union {
 	struct scm_data_accept sd;
 	struct scm_data_udp sd_udp;
+	struct scm_data_listener listener;
 	u_char buf[SCM_UDP_DATA_MAX + sizeof(struct scm_data_udp)];
     } u;
 
@@ -3643,6 +3657,9 @@ static void accept_control(struct context *ctx, int cur)
 	    retire_spawnd();
 	} else
 	    cleanup_spawnd(ctx, cur);
+	return;
+    case SCM_LISTENER:
+	check_listener_protocols(&u.listener);
 	return;
     case SCM_UDPDATA:{
 	    sd_ext.sd_udp = u.sd_udp;

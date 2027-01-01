@@ -285,11 +285,11 @@ const u_char *scm_secret(void)
     return secret_ok ? secret : NULL;
 }
 
-int spawnd_note_listener(sockaddr_union *sa __attribute__((unused)), void *data)
+int spawnd_note_listener(sockaddr_union *sa, void *data)
 {
     spawnd_data.listener_arr = Xrealloc(spawnd_data.listener_arr, (spawnd_data.listeners_max + 1) * sizeof(struct spawnd_context *));
     spawnd_data.listener_arr[spawnd_data.listeners_max] = (struct spawnd_context *) data;
-    memcpy(&spawnd_data.listener_arr[spawnd_data.listeners_max++]->sa, sa, sizeof(sockaddr_union));
+    memcpy(&spawnd_data.listener_arr[spawnd_data.listeners_max++]->sa, sa, su_len(sa));	// getaddrinfo() gives only the bytes of its family
     return 0;
 }
 

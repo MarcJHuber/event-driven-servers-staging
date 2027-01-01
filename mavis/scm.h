@@ -12,9 +12,11 @@
 #define __SCM_H__
 
 #include "misc/net.h"
+#include <sys/socket.h>
+#include <net/if.h>
 
 enum scm_token { SCM_DONE = 0, SCM_KEEPALIVE, SCM_MAY_DIE, SCM_DYING, SCM_BAD_CFG, SCM_MAX,
-    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN, SCM_UDPUSER, SCM_SECRET,
+    SCM_ACCEPT, SCM_UDPDATA, SCM_UDPDATA_MORE, SCM_UDPRETURN, SCM_UDPUSER, SCM_SECRET, SCM_LISTENER,
 };
 
 struct scm_data {
@@ -35,6 +37,13 @@ struct scm_data_accept {
     char realm[SCM_REALM_SIZE];
     int socktype;		// SOCK_STREAM, SOCK_SEQPACKET; SOCK_DGRAM
     int protocol;		// AF_INET, AF_INET6, ...
+};
+
+// To the first worker after the start of spawnd, one for each listener: the worker checks the listeners against its configuration
+struct scm_data_listener {
+    struct scm_data_accept sd;	// the data of a connection of this listener (SCM_ACCEPT, SCM_UDPDATA), with the type SCM_LISTENER
+    sockaddr_union sa;
+    char vrf[IFNAMSIZ];		// the VRF name that tac_plus-ng gets from a connection of this listener, or ""
 };
 
 struct scm_data_udp {
