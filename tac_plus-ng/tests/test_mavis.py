@@ -10518,8 +10518,8 @@ class ModuleScriptLists(DaemonTestCase):
         """600000 statements run at a login, and the worker frees them when it exits."""
         # "retire limit = 1": the worker exits when its first user ends; a long "cleanup interval" keeps it until then
         script = "\t\tscript in { %s }" % ("set $$CUSTOM_0 = x " * 599999 + "set $$CUSTOM_1 = last")
-        d = self.start_daemon("\tcleanup interval = 60\n\tretire limit = 1\n" + Stub.module(childs=(1, 1), script=script)
-                              + BACKEND + PERMIT)
+        top = "\tcleanup interval = 60\n\tretire limit = 1\n"
+        d = self.start_daemon(top + Stub.module(childs=(1, 1), script=script) + BACKEND + PERMIT)
         stub = Stub(d)
         stub.set(users={"alice": {"password": "pw"}})
         with cpu_bound_connection(d) as c:
@@ -10527,6 +10527,9 @@ class ModuleScriptLists(DaemonTestCase):
             ((worker, start),) = d.workers().items()
             d.baseline.forget(worker)
             d.baseline.forget_mavis_children()
+        # the hang probe of the cleanup starts a new worker, which reads the file again: without the long script, it is fast
+        d.body = top + Stub.module(childs=(1, 1)) + BACKEND + PERMIT
+        d.write_config()
         self.assertEqual(stub.requests(type="AUTH")[-1]["custom"], ["x", "last", None, None])
         # the SIGSEGV handler of the worker cannot run when the stack is full: only spawnd sees the signal
         end = b"child (pid %d) terminated " % worker
