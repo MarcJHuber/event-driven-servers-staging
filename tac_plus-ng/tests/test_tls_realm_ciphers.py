@@ -277,7 +277,7 @@ class SecondCipherLine(unittest.TestCase):
         self.assertIn("ERROR: LeakSanitizer", out)     # the configuration pools always leak: the report is there
         for k, v in first.items():
             with self.subTest(directive=k):
-                self.assertNotRegex(out, r"Direct leak of %d byte\(s\) in 1 object\(s\) allocated from:\n.* in (?:_+interceptor_)?strdup " % (len(v) + 1))
+                self.assertNotIn("Direct leak of %d byte(s) in 1 object(s)" % (len(v) + 1), out)   # no frame names: symbolize=0 drops them
 
 
 NO_PSK_CIPHER = ' has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK cannot work'
