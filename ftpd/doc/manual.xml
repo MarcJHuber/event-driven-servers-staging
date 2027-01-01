@@ -2002,7 +2002,10 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
       the name gets after <literal>CWD</literal> into the directory. Thus a
       rule that matches its own result applies again to the path of the
       entry, as it does for <literal>MLST</literal> of the name after
-      <literal>CWD</literal>. The entry <literal>.</literal> gets the facts
+      <literal>CWD</literal>. If the rules change the path of the entry to
+      a relative path, the entry gets no <literal>c</literal> and no
+      <literal>m</literal>, because a relative path has no fixed start
+      directory. The entry <literal>.</literal> gets the facts
       of <literal>MLST</literal> of the listed directory.</para>
     </section>
     <section>

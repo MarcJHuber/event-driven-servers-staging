@@ -265,14 +265,14 @@ static char *list_entry_path(struct context *ctx, char *name)
     memcpy(path, ctx->list_path, len);
     path[len] = 0;
     char *t = strrchr(path, '/');
-    if (t && !strcmp(name, "..")) {
+    if (t && !strcmp(name, ".."))
 	*(t == path ? t + 1 : t) = 0;
-	return rewritepath(ctx, path);
-    }
     // a rewrite rule can give a relative path ("d", "."), which has no "/" for the parent
-    if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", (len && path[len - 1] != '/') ? "/" : "", name) >= sizeof(path) - len)
+    else if ((size_t) snprintf(path + len, sizeof(path) - len, "%s%s", (len && path[len - 1] != '/') ? "/" : "", name) >= sizeof(path) - len)
 	return NULL;
-    return rewritepath(ctx, path);
+    t = rewritepath(ctx, path);
+    // a relative result of a rule has no known base (a listing changes the process directory): no object to check
+    return (t && *t != '/' && strcmp(t, path)) ? NULL : t;
 }
 
 static char *list_one(struct context *ctx, char *filename, enum list_mode mode, char *buffer, size_t buflen)
