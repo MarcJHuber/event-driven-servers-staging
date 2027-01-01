@@ -285,6 +285,8 @@ PSK_REALM = '\ttls psk = yes\n\tdevice psknas {\n\t\ttls psk id = psknas\n\t\ttl
 # a child realm has the devices of its own only: the listener needs a device for the client address
 PSK_CHILD = PSK_REALM + '\tdevice loopback {\n\t\taddress = 127.0.0.0/8\n\t}\n'
 NO_DEPTH = '"tls verify-depth" has no effect: the realm uses the TLS contexts of realm '
+# tls_settings_warnings() has no PSK cipher check in a BoringSSL or LibreSSL build
+PSK_WARNING = "psk" in features() and not features() & {"boringssl", "libressl"}
 
 
 class TlsStartWarnings(TlsTestCase):
@@ -313,7 +315,7 @@ class TlsStartWarnings(TlsTestCase):
         except (ConnectionError, TimeoutError, radius.ProtocolError):
             return False
 
-    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+    @unittest.skipUnless(PSK_WARNING, "the build has no TLS PSK, or no PSK cipher warning (BoringSSL, LibreSSL)")
     def test_inherited_list_without_psk_cipher(self):
         """The list of the default realm has no PSK cipher, so the TLS 1.2 PSK handshake with the child fails."""
         d = self.start_daemon(TLS_REALM % self.paths + lists(PARENT_CIPHER) + DEVICES + RADSEC
@@ -329,7 +331,7 @@ class TlsStartWarnings(TlsTestCase):
         self.assertTrue(self.psk12(d, "psk"))
         self.assertNotIn(NO_PSK_CIPHER, self.log(d))
 
-    @unittest.skipUnless("psk" in features(), "the build has no TLS PSK")
+    @unittest.skipUnless(PSK_WARNING, "the build has no TLS PSK, or no PSK cipher warning (BoringSSL, LibreSSL)")
     def test_psk_cipher_lists(self):
         psk_cipher = lists(PARENT_CIPHER + ":ECDHE-PSK-CHACHA20-POLY1305")
         for body, warning in ((lists(PARENT_CIPHER) + PSK_REALM, 'realm default: "tls ciphers"' + NO_PSK_CIPHER),
