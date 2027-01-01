@@ -238,6 +238,95 @@ class RegexConditions(FlagTestCase):
         self.assertEqual(self.holds_for("bob"), ["aaa", "device", "utag-not"])
 
 
+# conditions that hold for a shell authorization by alice (tag ops, group staff) from 127.0.0.1, rem_addr 10.1.2.3, port tty7
+TRUE_SHAPES = [
+    ("aaa", "aaa.protocol == tacacs"), ("aaa-re", "aaa.protocol =~ /^tacacs[.]tcp$$/"),
+    ("arg", "arg[service] == shell"), ("arg-re", "arg[service] =~ /^sh/"),
+    ("conn", "conn.protocol == tcp"), ("conn-re", "conn.protocol =~ /^tcp$$/"),
+    ("transport", "conn.transport == tcp"), ("transport-re", "conn.transport =~ /^tcp$$/"),
+    ("client-net", "client == lab"), ("client-addr", "client == 10.1.2.0/24"), ("client-text", 'client == "10.1.2.3"'),
+    ("client-re", "client =~ /^10[.]1[.]/"), ("client-posix", 'client =~ "^10[.]1[.]"'),
+    ("caddr", "client.address == 10.1.2.3"), ("caddr-text", 'client.address == "10.1.2.3"'), ("caddr-re", "client.address =~ /^10[.]/"),
+    ("cname", "client.name == lab"),
+    ("nac", "nac == lab"), ("nac-re", "nac =~ /^10[.]/"),
+    ("nas", "nas == localhost"), ("nas-re", "nas =~ /^127[.]/"),
+    ("host", "host == localhost"), ("host-re", "host =~ /^localhost$$/"),
+    ("device", "device == localhost"), ("device-addr", "device == 127.0.0.0/8"), ("device-re", "device =~ /^127[.]/"),
+    ("daddr", "device.address == 127.0.0.0/8"), ("daddr-re", "device.address =~ /^127[.]/"),
+    ("dname", "device.name == localhost"), ("dname-re", "device.name =~ /^local/"),
+    ("dport", "device.port == tty7"), ("dport-re", "device.port =~ /^tty/"),
+    ("port", "port == tty7"), ("port-re", "port =~ /^tty/"),
+    ("type", "type == author"), ("type-re", "type =~ /^auth/"),
+    ("user", "user == alice"), ("user-re", "user =~ /^ali/"),
+    ("utag", "user.tag == ops"), ("utag-re", "user.tag =~ /^ops$$/"),
+    ("member", "member == staff"), ("member-re", "member =~ /^sta/"), ("group", "group == staff"), ("group-re", "group =~ /^sta/"),
+    ("service", "service == shell"), ("service-re", "service =~ /^sh/"),
+    ("atype", "authen-type == ascii"), ("atype-re", "authen-type =~ /^asc/"),
+    ("priv", "priv-lvl == 1"), ("priv-re", "priv-lvl =~ /^1$$/"),
+    ("realm-re", "realm =~ /./"),
+    ("server", "server.address == 127.0.0.1"), ("server-re", "server.address =~ /^127[.]/"),
+    ("string", '"$${user}" == alice'), ("string-re", '"$${user}" =~ /^ali/'),
+    ("not", "!(user == bob)"), ("and", "(user == alice && service == shell)"), ("or", "(user == bob || client == lab)"),
+]
+
+# conditions that need a context that the request above does not give: the parser must take each of them
+PARSE_SHAPES = [
+    'cmd == ""', "cmd =~ /^show/", "context == admin", "context =~ /^adm/",
+    "client.dnsname == host.example", "client.dnsname =~ /example$$/", "device.dnsname == nas.example", "device.dnsname =~ /x/",
+    "nac-name == host.example", "nac-name =~ /x/", "nas-name == nas.example", "nas-name =~ /x/",
+    'dn == "cn=alice"', "dn =~ /^cn=/", "identity-source == local", "identity-source =~ /x/",
+    'memberof == "cn=staff"', "memberof =~ /staff/", "password == pw", "password =~ /x/",
+    "vrf == blue", "vrf =~ /x/", "user.original == alice", "user.original =~ /x/", "protocol == ip", "protocol =~ /x/",
+    "authen-action == login", "authen-action =~ /x/", "authen-method == tacacs+", "authen-method =~ /x/",
+    "authen-service == login", "authen-service =~ /x/", "endpoint == 00:11:22:33:44:55", "endpoint =~ /^0011/",
+    "device.tag == ops", "device.tag =~ /x/", "device.tag == device.tag", "device.tag == user.tag",
+    "user.tag == user.tag", "user.tag == device.tag", "realm == default", "server.name =~ /x/", "server.port =~ /^[0-9]/",
+    "acl == lab-acl", "time == always", 'client.address =~ "^10"',
+]
+
+
+class ConditionShapes(FlagTestCase):
+    """Each condition shape that the parser takes has an evaluation: one true condition per token and operator."""
+
+    CONFIG = """
+	time always { "* * * * *" }
+	net lab {
+		address = 10.1.2.0/24
+	}
+	group staff
+	acl lab-acl { permit }
+	user alice {
+		password login = clear alicepw
+		tag = ops
+		member = staff
+	}
+""" + shell_profile(TRUE_SHAPES + [("parse-%d" % i, c) for i, c in enumerate(PARSE_SHAPES)])
+
+    def test_each_shape_holds(self):
+        """With the ACL debug output on stderr, so that an error of the evaluator shows there."""
+        d = self.start_daemon(self.CONFIG, debug=512)
+        r = self.connect(daemon=d).author("alice", ["service=shell", "cmd="], rem_addr="10.1.2.3", port="tty7")
+        self.assertTrue(r.ok, r)
+        self.assertEqual([n for n in names(r) if not n.startswith("parse-")], sorted(n for n, _ in TRUE_SHAPES))
+        with open(d.stderr_path, errors="replace") as f:
+            out = f.read()
+        self.assertIn("[cmd] <pcre-regex> '^show' => false", out)
+        self.assertNotIn("has no evaluation", out)
+
+    def test_parser_takes_each_shape(self):
+        code, out = parse_only(self.daemon.cfg)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("no evaluation", out)
+
+    def test_client_name_regex_stays_refused(self):
+        cfg = os.path.join(self.daemon.tmp, "regex.cfg")
+        with open(self.daemon.cfg) as f, open(cfg, "w") as g:
+            g.write(f.read().replace("client.name == lab", "client.name =~ /lab/"))
+        code, out = parse_only(cfg)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("REGEX matching isn't supported for 'client.name'", out)
+
+
 VENDOR_SPECIFIC = 26
 
 

@@ -3937,7 +3937,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>login, enable, ppp</entry>
+                <entry>none, line, enable, local, tacacs+, ...</entry>
               </row>
               <row>
                 <entry>
@@ -3947,7 +3947,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
-                <entry>none, line, enable, local, tacacs+</entry>
+                <entry>login, enable, ppp, ...</entry>
               </row>
               <row>
                 <entry>
@@ -4014,9 +4014,9 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>conn.protocol</literal>
                 </entry>
                 <entry>
-                  <literal>== !=</literal>
+                  <literal>== != =~ !~</literal>
                 </entry>
-                <entry>Protocol</entry>
+                <entry>Protocol or REGEX</entry>
                 <entry><literal>tcp</literal>, <literal>udp</literal></entry>
               </row>
               <row>
@@ -4024,9 +4024,9 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>conn.transport</literal>
                 </entry>
                 <entry>
-                  <literal>== !=</literal>
+                  <literal>== != =~ !~</literal>
                 </entry>
-                <entry>Transport</entry>
+                <entry>Transport or REGEX</entry>
                 <entry><literal>tls</literal>, <literal>dtls</literal>, <literal>tcp</literal>, <literal>udp</literal></entry>
               </row>
               <row>
@@ -4128,7 +4128,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>String or REGEX</entry>
+                <entry>Group object name or REGEX</entry>
                 <entry>group membership</entry>
               </row>
               <row>
@@ -4158,7 +4158,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>[deprecated, use <literal>client.name</literal>] String or REGEX</entry>
+                <entry>[deprecated, use <literal>client.dnsname</literal>] String or REGEX</entry>
                 <entry>client DNS PTR</entry>
               </row>
               <row>
@@ -4169,7 +4169,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>[deprecated, use <literal>device</literal>] String or REGEX</entry>
-                <entry>device or net object name (incl. parents), matches NAC remote address (rem_addr)</entry>
+                <entry>device or net object name (incl. parents), or device address</entry>
               </row>
               <row>
                 <entry>
@@ -4178,7 +4178,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>[deprecated, use <literal>device.name</literal>] String or REGEX</entry>
+                <entry>[deprecated, use <literal>device.dnsname</literal>] String or REGEX</entry>
                 <entry>NAS/NAD DNS PTR</entry>
               </row>
               <row>
@@ -4203,7 +4203,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
               </row>
               <row>
                 <entry>
-                  <literal>priv-lvlp</literal>
+                  <literal>priv-lvl</literal>
                 </entry>
                 <entry>
                   <literal>== != =~ !~</literal>
@@ -4230,18 +4230,18 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                 <entry>
                   <literal>== != =~ !~</literal>
                 </entry>
-                <entry>RADIUS attribute value</entry>
-                <entry/>
+                <entry>RADIUS attribute value or REGEX</entry>
+                <entry>a numeric attribute (integer, time, enum) takes a number or a value name, and no REGEX; an octets or vsa attribute takes no condition</entry>
               </row>
               <row>
                 <entry>
                   <literal>realm</literal>
                 </entry>
                 <entry>
-                  <literal>== !=</literal>
+                  <literal>== != =~ !~</literal>
                 </entry>
-                <entry>Realm object name</entry>
-                <entry/>
+                <entry>Realm object name or REGEX</entry>
+                <entry>incl. parents</entry>
               </row>
               <row>
                 <entry>

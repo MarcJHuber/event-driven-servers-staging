@@ -3504,7 +3504,7 @@ static str_t *or_none(str_t *s)
 }
 
 // the key fields of a cache entry, each with its length first (0 for no value): the request values that a rule can
-// test and that can differ on one connection, see key_misses(); NULL if the session does not use the cache
+// test and that can differ on one connection, see cond_class(); NULL if the session does not use the cache
 static char *user_profile_key(tac_session *session, size_t *key_len)
 {
     if (!session->user || session->user_is_session_specific || session->bad_backend_data)
@@ -3544,16 +3544,54 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
     return key;
 }
 
-// a condition on a value that is not in the key: a ruleset that tests it does not use the cache
-static int key_misses(struct mavis_cond *m)
+// each leaf shape (type, token) that tac_script_cond_eval() evaluates, and whether user_profile_key() has its value
+enum cond_class { COND_NO_PATH = 0, COND_KEYED, COND_NOT_KEYED };
+
+static enum cond_class cond_class(struct mavis_cond *m)
 {
     switch (m->type) {
+    case S_exclmark:
+    case S_and:
+    case S_or:
+    case S_acl:
+    case S_false:
+    case S_member:
+    case S_realm:
+    case S_aaa_protocol:
+    case S_devicetag:
+    case S_usertag:
+	return COND_KEYED;
     case S_time:
     case S_radius:
-	return 1;
+	return COND_NOT_KEYED;
+    case S_host:
+	return (m->s.token == S_nas || m->s.token == S_host) ? COND_KEYED : COND_NO_PATH;
+    case S_net:
+	switch (m->s.token) {
+	case S_nas:
+	case S_nac:
+	case S_client:
+	case S_clientname:
+	    return COND_KEYED;
+	default:
+	    return COND_NO_PATH;
+	}
+    case S_address:
+	switch (m->s.token) {
+	case S_nas:
+	case S_nac:
+	case S_client:
+	case S_clientaddress:
+	    return COND_KEYED;
+	default:
+	    return COND_NO_PATH;
+	}
     case S_equal:
     case S_regex:
     case S_slash:
+	// a text comparison needs the text in s.rhs
+	if (m->type == S_equal && (!m->s.rhs_txt || m->s.rhs != m->s.rhs_txt))
+	    return COND_NO_PATH;
 	switch (m->s.token) {
 	case S_arg:
 	case S_cmd:
@@ -3561,12 +3599,66 @@ static int key_misses(struct mavis_cond *m)
 	case S_password:
 	case S_radius:
 	case S_string:
-	    return 1;
+	    return COND_NOT_KEYED;
+	    // "==" gives these a type of their own
+	case S_aaa_protocol:
+	case S_device:
+	case S_deviceaddress:
+	case S_devicename:
+	case S_devicetag:
+	case S_host:
+	case S_member:
+	case S_nac:
+	case S_nas:
+	case S_realm:
+	case S_usertag:
+	    return m->type == S_equal ? COND_NO_PATH : COND_KEYED;
+	case S_authen_action:
+	case S_authen_type:
+	case S_authen_service:
+	case S_authen_method:
+	case S_privlvl:
+	case S_vrf:
+#if defined(WITH_SSL)
+	case S_tls_conn_version:
+	case S_tls_conn_cipher:
+	case S_tls_peer_cert_issuer:
+	case S_tls_peer_cert_subject:
+	case S_tls_conn_cipher_strength:
+	case S_tls_peer_cn:
+	case S_tls_psk_identity:
+	case S_tls_client_cn:
+	case S_tls_client_cert_issuer:
+	case S_tls_client_cert_subject:
+#endif
+	case S_conn_protocol:
+	case S_conn_transport:
+	case S_client:
+	case S_clientaddress:
+	case S_clientdns:
+	case S_nacname:
+	case S_devicedns:
+	case S_nasname:
+	case S_deviceport:
+	case S_port:
+	case S_type:
+	case S_endpoint:
+	case S_user:
+	case S_user_original:
+	case S_service:
+	case S_protocol:
+	case S_dn:
+	case S_identity_source:
+	case S_memberof:
+	case S_server_name:
+	case S_server_port:
+	case S_server_address:
+	    return COND_KEYED;
 	default:
-	    return 0;
+	    return COND_NO_PATH;
 	}
     default:
-	return 0;
+	return COND_NO_PATH;
     }
 }
 
@@ -6694,9 +6786,6 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 	    {			//S_tilde
 		int errcode = 0;
 
-		if (m->s.token == S_clientname)
-		    parse_error(sym, "REGEX matching isn't supported for '%s'", codestring[m->s.token].txt);
-
 		if (m->s.token == S_radius) {
 		    struct rad_dict_attr *attr = (struct rad_dict_attr *) m->s.lhs;
 		    if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum)
@@ -6707,6 +6796,8 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 		    m->s.token = S_member;
 
 		m->type = S_regex;
+		if (cond_class(m) == COND_NO_PATH)
+		    parse_error(sym, "REGEX matching isn't supported for '%s'", codestring[m->s.token].txt);
 		sym->flag_parse_pcre = 1;
 		sym_get(sym);
 		m->s.rhs_txt = mem_strdup(mem, sym->buf);
@@ -6759,16 +6850,39 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
     return NULL;
 }
 
+// a leaf that the parser builds, but that tac_script_cond_eval() cannot evaluate, is a defect of the daemon
+static void cond_check(struct sym *sym, struct mavis_cond *m)
+{
+    if (!m)
+	return;
+    switch (m->type) {
+    case S_exclmark:
+    case S_and:
+    case S_or:
+	for (int i = 0; i < m->m.n; i++)
+	    cond_check(sym, m->m.e[i]);
+	break;
+    default:
+	if (cond_class(m) == COND_NO_PATH)
+	    parse_error(sym, "Condition [%s] %s '%s' has no evaluation.", codestring[m->s.token].txt, codestring[m->type].txt,
+			m->s.rhs_txt ? m->s.rhs_txt : "");
+    }
+}
+
 static struct mavis_cond *tac_script_cond_parse(struct sym *sym, mem_t *mem, tac_realm *realm, tac_user *user)
 {
     struct sym *cond_sym = NULL;
+    struct mavis_cond *m;
     if (sym_normalize_cond_start(sym, &cond_sym)) {
-	struct mavis_cond *m = tac_script_cond_parse_r(cond_sym, mem, realm, user, 0);
+	m = tac_script_cond_parse_r(cond_sym, mem, realm, user, 0);
 	report(NULL, LOG_DEBUG, DEBUG_PARSE_FLAG, "normalized condition: %s", cond_sym->in);
+	cond_check(cond_sym, m);
 	sym_child_free(cond_sym);
-	return m;
+    } else {
+	m = tac_script_cond_parse_r(sym, mem, realm, user, 0);
+	cond_check(sym, m);
     }
-    return tac_script_cond_parse_r(sym, mem, realm, user, 0);
+    return m;
 }
 
 static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, int res)
@@ -6837,6 +6951,14 @@ static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, ch
     return res;
 }
 
+// cond_class() has the leaf, but tac_script_cond_eval() has no case for it: a defect of the daemon
+static int cond_no_path(tac_session *session, struct mavis_cond *m)
+{
+    report(session, LOG_ERR, ~0, "line %u: condition [%s] %s has no evaluation", m->line, codestring[m->s.token].txt, codestring[m->type].txt);
+    session->not_cacheable = BISTATE_YES;
+    return tac_script_cond_eval_res(session, m, 0);
+}
+
 static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum token level)
 {
     int res = 0;
@@ -6845,7 +6967,10 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 
     if (!m)
 	return 0;
-    if (key_misses(m))
+    enum cond_class class = cond_class(m);
+    if (class == COND_NO_PATH)
+	return cond_no_path(session, m);
+    if (class == COND_NOT_KEYED)
 	session->not_cacheable = BISTATE_YES;
     switch (m->type) {
     case S_exclmark:
@@ -6876,11 +7001,10 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		res = v6_contains(&((struct in6_cidr *) (m->s.rhs))->addr, ((struct in6_cidr *) (m->s.rhs))->mask, &session->nac_address);
 	    break;
 	case S_nas:
-	case S_device:
-	case S_deviceaddress:
 	    res = v6_contains(&((struct in6_cidr *) (m->s.rhs))->addr, ((struct in6_cidr *) (m->s.rhs))->mask, &session->ctx->device_addr);
+	    break;
 	default:
-	    ;
+	    return cond_no_path(session, m);
 	}
 	return tac_script_cond_eval_res(session, m, res);
     case S_host:
@@ -6893,7 +7017,9 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    struct in6_addr addr = session->ctx->device_addr;
 	    check_aggregate(session->ctx->realm, &addr, S_net);
 	    res = radix_lookup(net->nettree, &addr, NULL) ? -1 : 0;
-	} else if (session->nac_addr_valid) {
+	} else if (m->s.token != S_nac && m->s.token != S_client && m->s.token != S_clientname)
+	    return cond_no_path(session, m);
+	else if (session->nac_addr_valid) {
 	    tac_net *net = (tac_net *) (m->s.rhs);
 	    struct in6_addr addr = session->nac_address;
 	    check_aggregate(session->ctx->realm, &addr, S_net);
@@ -7189,7 +7315,8 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 		}
 	    }
 	    break;
-	default:;
+	default:
+	    return cond_no_path(session, m);
 	}
 	if (!v || !v->txt)
 	    return 0;
@@ -7197,9 +7324,9 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v->len = strlen(v->txt);
 	res = tac_mavis_cond_compare(session, m, v->txt, v->len);
 	return tac_script_cond_eval_res(session, m, res);
-    default:;
+    default:
+	return cond_no_path(session, m);
     }
-    return 0;
 }
 
 #ifdef WITH_PCRE2

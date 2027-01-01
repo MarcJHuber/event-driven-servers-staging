@@ -6518,6 +6518,38 @@ class EapTlsClientLogVariables(EapTlsTestCase):
             self.assertIn("cn=cert-user verify= code=", f.read())
 
 
+# each tls.client.* condition that holds adds Cisco-AVPair "tactest-<name>"
+EAP_CLIENT_CONDITIONS = [
+    ("cn", "tls.client.cn == cert-user"), ("cn-re", "tls.client.cn =~ /^cert-/"), ("cn-posix", 'tls.client.cn =~ "^cert-"'),
+    ("cn-other", "tls.client.cn == other-user"),
+    ("subject", 'tls.client.cert.subject == "/CN=cert-user"'), ("subject-re", "tls.client.cert.subject =~ /CN=cert-user$$/"),
+    ("issuer", 'tls.client.cert.issuer == "/O=tactest/CN=tactest root"'), ("issuer-re", "tls.client.cert.issuer =~ /tactest root$$/"),
+]
+EAP_CLIENT_CONDITION_POLICY = eap_policy(users="""
+\tprofile eap-client-conditions {
+\t\tscript {
+%s\t\t\tpermit
+\t\t}
+\t}
+\tuser cert-user {
+\t\tprofile = eap-client-conditions
+\t}
+""" % "".join('\t\t\tif (%s) set radius[Cisco:Cisco-AVPair] = "tactest-%s"\n' % (c, n) for n, c in EAP_CLIENT_CONDITIONS))
+
+
+class EapTlsClientConditions(EapTlsTestCase):
+    """tls.client.cn, tls.client.cert.subject and tls.client.cert.issuer conditions read the EAP session certificate."""
+
+    POLICY = EAP_CLIENT_CONDITION_POLICY
+
+    def test_client_conditions(self):
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        self.assertEqual(peer.last_reply.code_name, "Access-Accept")
+        self.assertEqual(sorted(cisco_avpairs(peer.last_reply)),
+                         sorted(b"tactest-" + n.encode() for n, _ in EAP_CLIENT_CONDITIONS if n != "cn-other"))
+
+
 EAP_CRL_POLICY = ("\tradius.access log = authentication\n" + Stub.module(childs=(1, 1)) + eap_policy(users=EAP_USERS)
                   + "\tcrl backend = mavis\n")
 
