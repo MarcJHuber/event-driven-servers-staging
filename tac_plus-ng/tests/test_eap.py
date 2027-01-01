@@ -8015,6 +8015,46 @@ class EapMd5Nak(EapInitialDuplicateHelpers, EapMd5TestCase):
         self.assertEqual(replies[0].get(radius.STATE), replies[1].get(radius.STATE))
 
 
+class EapMd5ChallengeWithoutRandom(EapInitialDuplicateHelpers, EapMd5TestCase):
+    """RAND_bytes() fails for the first MD5-Challenge: the session ends, and a retransmission starts a new conversation.
+
+    The failed session stayed in the tree without a first method, so the
+    retransmission got an EAP-Request of type 0.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rand = FailingAlloc("RAND_bytes", EAP_MD5_LEN, nth=2)   # the challenge; the 1st call of 16 bytes is the State
+        try:
+            with cls.rand.environ():
+                super().setUpClass()
+        except BaseException:
+            cls.rand.remove()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            cls.rand.remove()
+
+    def test_retransmission_gets_a_new_challenge(self):
+        peer = self.peer()
+        request = peer.request(radius.eap_packet(radius.EAP_RESPONSE, 1, radius.EAP_TYPE_IDENTITY, b"md5-user"))
+        self.rand.arm()
+        first, resent = self.send_identical(peer.client, request)
+        pid = self.rand.failed()
+        self.assert_reject(first, 1)
+        self.assertEqual(first.get(radius.STATE), [], first)
+        identifier, challenge = peer.challenge(resent)
+        self.assertEqual(identifier, 2, resent)
+        peer.state = resent.get(radius.STATE)[0]
+        reply = peer.md5_response(identifier, eap_md5_value(identifier, b"md5-secret", challenge))
+        self.assert_accept(reply, identifier)
+        self.assertIn(pid, self.daemon.workers())
+
+
 EAP_MD5_DEVICE_DENY_POLICY = eap_md5_policy(extra="\t\tmab-eap = yes\n", device="\t\tscript { deny }\n")
 
 

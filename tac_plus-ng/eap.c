@@ -1193,7 +1193,13 @@ static void eap_send_md5_challenge(tac_session *session, struct eap_session *es,
     u_char payload[1 + EAP_MD5_CHALLENGE_LEN];
 
     if (RAND_bytes(es->md5_challenge, EAP_MD5_CHALLENGE_LEN) != 1) {
-	eap_send_failure(session, es, es->client_identifier);
+	u_char fail_id = es->client_identifier;
+
+	if (!cache) {	// a first reply: a retransmission must not find a session without a first method
+	    eap_drop_session(session->ctx->realm, es);
+	    es = NULL;
+	}
+	eap_send_failure(session, es, fail_id);
 	return;
     }
 
