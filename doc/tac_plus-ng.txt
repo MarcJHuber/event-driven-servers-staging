@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 27738e9c240ad5a1355144ce2507c1aa969487ca $
+   $Id: fe56ab8e6532e5e7008bb369e756fdc33d21f9be $
      __________________________________________________________
 
    Table of Contents
@@ -3649,9 +3649,10 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    arg[ attr ] == != =~ !~ String or REGEX arg[protocol],
    arg[service], ...
    authen-action == != =~ !~ String or REGEX login, chpass
-   authen-method == != =~ !~ String or REGEX login, enable, ppp
-   authen-service == != =~ !~ String or REGEX none, line, enable,
-   local, tacacs+
+   authen-method == != =~ !~ String or REGEX none, line, enable,
+   local, tacacs+, ...
+   authen-service == != =~ !~ String or REGEX login, enable, ppp,
+   ...
    authen-type == != =~ !~ String or REGEX TACACS+: ascii, pap,
    chap, mschap, mschapv2, sshkey, sshcer, RADIUS: pap, chap,
    ms-chap, authorization, eap-tls, eap-md5, mab-eap, call-check,
@@ -3672,8 +3673,9 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    condition compares it with the client address text.
    client.dnsname == != =~ !~ Client DNS PTR record
    cmd == != =~ !~ String or REGEX shell command line
-   conn.protocol == != Protocol tcp, udp
-   conn.transport == != Transport tls, dtls, tcp, udp
+   conn.protocol == != =~ !~ Protocol or REGEX tcp, udp
+   conn.transport == != =~ !~ Transport or REGEX tls, dtls, tcp,
+   udp
    context == != =~ !~ String or REGEX current exec context
    device == != =~ !~ Device (host) object name, net object name,
    device address, or REGEX incl. parents. A REGEX compares with
@@ -3688,26 +3690,28 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"
    dn == != =~ !~ String or REGEX MAVIS dn attribute
    identity-source == != =~ !~ String or REGEX
    authenticating/authorizing MAVIS module
-   member == != =~ !~ String or REGEX group membership
+   member == != =~ !~ Group object name or REGEX group membership
    memberof == != =~ !~ String or REGEX MAVIS memberOf attribute
    nac == != =~ !~ [deprecated, use client] String or REGEX net
    object name (incl. parents), client remote address (rem_addr)
-   nac-name == != =~ !~ [deprecated, use client.name] String or
+   nac-name == != =~ !~ [deprecated, use client.dnsname] String or
    REGEX client DNS PTR
    nas == != =~ !~ [deprecated, use device] String or REGEX device
-   or net object name (incl. parents), matches NAC remote address
-   (rem_addr)
-   nas-name == != =~ !~ [deprecated, use device.name] String or
+   or net object name (incl. parents), or device address
+   nas-name == != =~ !~ [deprecated, use device.dnsname] String or
    REGEX NAS/NAD DNS PTR
    password == != =~ !~ String or REGEX session user password
    port == != =~ !~ [deprecated, use device.port] String or REGEX
    session port (vty02, console, ...)
-   priv-lvlp == != =~ !~ String or REGEX session privilege level
-   (0 ... 15) reported by the device
+   priv-lvl == != =~ !~ String or REGEX session privilege level (0
+   ... 15) reported by the device
    protocol == != =~ !~ String or REGEX session protocol (ppp,
    ...)
    radius[ RADIUS attribute ] == != =~ !~ RADIUS attribute value
-   realm == != Realm object name
+   or REGEX a numeric attribute (integer, time, enum) takes a
+   number or a value name, and no REGEX; an octets or vsa
+   attribute takes no condition
+   realm == != =~ !~ Realm object name or REGEX incl. parents
    server.address == != =~ !~ Server address
    server.name == != =~ !~ Server host name
    server.port == != =~ !~ Server TCP port

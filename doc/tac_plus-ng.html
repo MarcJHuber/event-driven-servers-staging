@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">TACACS+ NG</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 27738e9c240ad5a1355144ce2507c1aa969487ca $<br></span>
+<span class="releaseinfo">$Id: fe56ab8e6532e5e7008bb369e756fdc33d21f9be $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -3058,13 +3058,13 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 <td><tt class="literal">authen-method</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
 <td>String or REGEX</td>
-<td>login, enable, ppp</td>
+<td>none, line, enable, local, tacacs+, ...</td>
 </tr>
 <tr>
 <td><tt class="literal">authen-service</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
 <td>String or REGEX</td>
-<td>none, line, enable, local, tacacs+</td>
+<td>login, enable, ppp, ...</td>
 </tr>
 <tr>
 <td><tt class="literal">authen-type</tt></td>
@@ -3104,14 +3104,14 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 </tr>
 <tr>
 <td><tt class="literal">conn.protocol</tt></td>
-<td><tt class="literal">== !=</tt></td>
-<td>Protocol</td>
+<td><tt class="literal">== != =~ !~</tt></td>
+<td>Protocol or REGEX</td>
 <td><tt class="literal">tcp</tt>, <tt class="literal">udp</tt></td>
 </tr>
 <tr>
 <td><tt class="literal">conn.transport</tt></td>
-<td><tt class="literal">== !=</tt></td>
-<td>Transport</td>
+<td><tt class="literal">== != =~ !~</tt></td>
+<td>Transport or REGEX</td>
 <td><tt class="literal">tls</tt>, <tt class="literal">dtls</tt>, <tt class="literal">tcp</tt>, <tt class="literal">udp</tt></td>
 </tr>
 <tr>
@@ -3171,7 +3171,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 <tr>
 <td><tt class="literal">member</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
-<td>String or REGEX</td>
+<td>Group object name or REGEX</td>
 <td>group membership</td>
 </tr>
 <tr>
@@ -3189,19 +3189,19 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 <tr>
 <td><tt class="literal">nac-name</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
-<td>[deprecated, use <tt class="literal">client.name</tt>] String or REGEX</td>
+<td>[deprecated, use <tt class="literal">client.dnsname</tt>] String or REGEX</td>
 <td>client DNS PTR</td>
 </tr>
 <tr>
 <td><tt class="literal">nas</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
 <td>[deprecated, use <tt class="literal">device</tt>] String or REGEX</td>
-<td>device or net object name (incl. parents), matches NAC remote address (rem_addr)</td>
+<td>device or net object name (incl. parents), or device address</td>
 </tr>
 <tr>
 <td><tt class="literal">nas-name</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
-<td>[deprecated, use <tt class="literal">device.name</tt>] String or REGEX</td>
+<td>[deprecated, use <tt class="literal">device.dnsname</tt>] String or REGEX</td>
 <td>NAS/NAD DNS PTR</td>
 </tr>
 <tr>
@@ -3217,7 +3217,7 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 <td>session port (vty02, console, ...)</td>
 </tr>
 <tr>
-<td><tt class="literal">priv-lvlp</tt></td>
+<td><tt class="literal">priv-lvl</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
 <td>String or REGEX</td>
 <td>session privilege level (0 ... 15) reported by the device</td>
@@ -3231,14 +3231,14 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</pre></td>
 <tr>
 <td><tt class="literal">radius[</tt> <span class="emphasis"><i class="emphasis">RADIUS attribute</i></span> <tt class="literal">]</tt></td>
 <td><tt class="literal">== != =~ !~</tt></td>
-<td>RADIUS attribute value</td>
-<td>&nbsp;</td>
+<td>RADIUS attribute value or REGEX</td>
+<td>a numeric attribute (integer, time, enum) takes a number or a value name, and no REGEX; an octets or vsa attribute takes no condition</td>
 </tr>
 <tr>
 <td><tt class="literal">realm</tt></td>
-<td><tt class="literal">== !=</tt></td>
-<td>Realm object name</td>
-<td>&nbsp;</td>
+<td><tt class="literal">== != =~ !~</tt></td>
+<td>Realm object name or REGEX</td>
+<td>incl. parents</td>
 </tr>
 <tr>
 <td><tt class="literal">server.address</tt></td>
