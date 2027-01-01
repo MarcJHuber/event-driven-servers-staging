@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: 9d7803ed0fa69861a6f1045aed4433a32a2c04f9 $
+   $Id: f08b620c2f698a4d654fb6f19ef8b8df2a6e5a2d $
      __________________________________________________________
 
    Table of Contents
@@ -515,6 +515,13 @@ syslog severity = INFO
    scratch. Listening sockets that the new configuration still has
    are kept open across the restart, so clients are neither
    refused nor reset during a reload.
+
+   When spawnd finds that a worker ended with exit code 78 (a
+   configuration error), and no worker has told spawnd yet that it
+   read the configuration, spawnd also ends with exit code 78.
+   After a SIGHUP, only the workers that spawnd started after the
+   restart count: a worker from before the restart that ends with
+   exit code 78 does not stop spawnd.
 
    The daemon is only checking for signals every couple of
    seconds, so actions aren't necessarily immediate.
