@@ -193,9 +193,9 @@ char *tls_psk_hex_decode(const char *hex, u_char *key, size_t *len)
 }
 #endif
 
-// "tls crl-dir": the files of mavis_tacplus-ng_crl.pl, <dir>/<AKI, or the MD5 of the issuer>/<serial>, for the peer
-// certificate cert and then for the certificates of its chain. debug() gets the lines of each check, with debug_subject
-// also the subject of the certificate.
+// "tls crl-dir": the files <dir>/<AKI>/<serial> of mavis_tacplus-ng_crl.pl, or <dir>/<MD5 of the issuer>/<serial> for a
+// certificate without an AKI key identifier, for the peer certificate cert and then for the certificates of its chain.
+// debug() gets the lines of each check, with debug_subject also the subject of the certificate.
 enum tls_crldir tls_crldir_check(const char *dir, X509 *cert, STACK_OF(X509) *chain,
 				 void (*debug)(void *, const char *label, const char *value), int debug_subject,
 				 void (*lookup_error)(void *, const char *file, int err), void *arg)

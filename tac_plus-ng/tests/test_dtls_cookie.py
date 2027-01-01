@@ -102,7 +102,6 @@ def library():
 
 class CookieInputCase:
     def cookie_input(self, peer, local, secret=SECRET):
-        self._secret = secret   # c_char_p keeps no reference
         return CookieInput(sockaddr(peer), sockaddr(local), secret, len(secret))
 
     def make(self, peer, local, at=AT, age=0):

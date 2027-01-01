@@ -208,7 +208,7 @@ int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *d
     return 1;
 }
 
-// The listener versions (one byte each, 0: all) have DTLS 1.2: DTLSv1_listen() takes its ClientHello.
+// DTLSv1_listen() takes the ClientHello for the listener versions (one byte each): a list with DTLS 1.2 or 1.0, or 0.
 int dtls12_listener(u_int versions)
 {
     int listener12 = !versions;

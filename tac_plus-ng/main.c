@@ -44,7 +44,6 @@
 #include <netinet/tcp.h>
 #include "misc/buffer.h"
 #include "misc/strops.h"
-#include "misc/mymd5.h"
 #include "mavis/log.h"
 #include "misc/mytimegm.h"
 #include "misc/tls_load.h"
@@ -61,7 +60,6 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
-#include <openssl/hmac.h>
 #endif
 #if (defined(WITH_SSL) || defined(WITH_CRYPTO)) && OPENSSL_VERSION_NUMBER >= 0x30000000
 #include <openssl/types.h>
