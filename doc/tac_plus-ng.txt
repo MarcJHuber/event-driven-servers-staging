@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: c7a02ab50119489865146172c58ffaba1205b7d5 $
+   $Id: b28724bfb96ec449de2cb9ffc1a405c3699dd449 $
      __________________________________________________________
 
    Table of Contents
@@ -5410,6 +5410,38 @@ id = spawnd {
         listen { port = 1813 protocol = UDP aaa.protocol = radius.udp fl
 ag = accounting }
 }
+
+   At the start, the daemon logs one warning for each TCP or SCTP
+   listener whose configuration allows TACACS+ and RADIUS: no
+   aaa.protocol of the listener and no aaa.protocol.allowed of its
+   realm limits it. An example is listener [0.0.0.0]:49 accepts
+   TACACS+ and RADIUS; set "aaa.protocol" to limit it. This is a
+   check of the configuration only. A warning does not show that
+   the listener takes both protocols. The check uses only the
+   settings of the listener and of its realm. The settings of a
+   device, for example a target realm, can still reject or allow a
+   protocol. With net.ipv4.tcp_l3mdev_accept=1, a TCP listener
+   whose socket is in no VRF takes the clients of each VRF. If the
+   realm of the listener is the default realm (no realm, realm =
+   default, or a realm name that does not exist) and a realm has
+   the name of the VRF of the client, a connection gets that
+   realm. The check knows no client, thus it uses the realm of the
+   listener. For a listener that is not bound yet, the check uses
+   the VRF of its vrf setting. The socket can get another device
+   name later (an alternative name of the device, or the scope of
+   a link-local IPv6 address), and then a connection can get
+   another realm.
+
+   The first worker after the start or after a reload (SIGHUP)
+   does the check. Thus, if no warning is logged, the listeners
+   are not always limited. In single process mode (single process
+   = yes), the daemon does not do the check. With instances min =
+   0, the warning comes when the first connection starts the first
+   worker. If the first worker stops before it does the check, or
+   if spawnd cannot send all listeners to it, the daemon does not
+   do the missing checks until the next start or reload. In the
+   second case, spawnd logs the number of listeners that it did
+   not send.
      __________________________________________________________
 
 6.2. RADIUS DACLs
