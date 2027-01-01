@@ -1586,9 +1586,9 @@ static void accept_control_tls(struct context *ctx, int cur)
 				if (x) {
 				    BIO *bio = BIO_new(BIO_s_mem());
 
-				    size_t buf_len = 0;
-				    if (X509_NAME_print_ex(bio, x, 0, XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_SPC_EQ | ASN1_STRFLGS_ESC_QUOTE) != 1) {
-					buf_len = BIO_read(bio, buf, sizeof(buf) - 1);
+				    // X509_NAME_print_ex() returns the number of bytes it printed (0 for an empty name), or -1
+				    if (bio && X509_NAME_print_ex(bio, x, 0, XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_SPC_EQ | ASN1_STRFLGS_ESC_QUOTE) > 0) {
+					int buf_len = BIO_read(bio, buf, sizeof(buf) - 1);
 					if (buf_len > 0) {
 					    buf[buf_len] = 0;
 					    report(&session, LOG_DEBUG, DEBUG_NET_FLAG, "cert subject: %s", buf);
@@ -1606,12 +1606,12 @@ static void accept_control_tls(struct context *ctx, int cur)
 			    }
 
 			    x = X509_get_issuer_name(cer);
+			    int cert_issuer_len = 0;
+			    char *cert_issuer = NULL;
 			    if (x) {
 				BIO *bio = BIO_new(BIO_s_mem());
 
-				size_t cert_issuer_len = 0;
-				char *cert_issuer = NULL;
-				if (X509_NAME_print_ex(bio, x, 0, XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_SPC_EQ | ASN1_STRFLGS_ESC_QUOTE) != 1) {
+				if (bio && X509_NAME_print_ex(bio, x, 0, XN_FLAG_SEP_CPLUS_SPC | XN_FLAG_SPC_EQ | ASN1_STRFLGS_ESC_QUOTE) > 0) {
 				    cert_issuer_len = BIO_read(bio, buf, sizeof(buf) - 1);
 				    if (cert_issuer_len > 0) {
 					cert_issuer = buf;
@@ -1633,6 +1633,11 @@ static void accept_control_tls(struct context *ctx, int cur)
 					}
 				    }
 				}
+			    }
+			    if (!cert_issuer && !aki_len) {	// an empty or unprintable issuer name: no CRL directory to check
+				reject_conn(ctx, "cert issuer name not printable", __func__, __LINE__);
+				X509_free(cert);
+				return;
 			    }
 			    *p++ = '/';
 
