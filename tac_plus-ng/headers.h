@@ -754,6 +754,7 @@ struct tac_session {
 	    u_char *challenge;
 	    size_t challenge_len;
 	    u_char *nt_response;
+	    char *auth_response; // mschapv2 auth response
 	    char *nt_key; // Hexadecimal NT hash or PasswordHashHash, MAVIS only
 	    u_char key_is_hashhash;
 	    u_char version;

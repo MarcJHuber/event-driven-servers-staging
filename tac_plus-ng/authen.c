@@ -3269,18 +3269,24 @@ static void set_mschap_attributes(tac_session *session, enum token res, int nt_h
 
 	// MS-CHAP2-Success: 1 + 1 + 4 + 45 = 51
 	if ((size_t) (data_end - data) >= 51 + RADIUS_HDR_SIZE + rad_ma_reserve(session)) {
-	    *data++ = RADIUS_A_VENDOR_SPECIFIC;
-	    *data++ = 51;
-	    data = set_uint(data, RADIUS_VID_MICROSOFT, 4);
-	    *data++ = RADIUS_A_MS_CHAP2_SUCCESS;
-	    *data++ = 45;
-	    data_len += 8;
-	    *data++ = session->mschap.ident;
-	    data_len++;
-	    *data++ = 'S';
-	    data_len++;
-	    *data++ = '=';
-	    data_len++;
+	    if (!eap) {
+		*data++ = RADIUS_A_VENDOR_SPECIFIC;
+		*data++ = 51;
+		data = set_uint(data, RADIUS_VID_MICROSOFT, 4);
+		*data++ = RADIUS_A_MS_CHAP2_SUCCESS;
+		*data++ = 45;
+		data_len += 8;
+		*data++ = session->mschap.ident;
+		data_len++;
+		*data++ = 'S';
+		data_len++;
+		*data++ = '=';
+		data_len++;
+	    } else {
+		session->mschap.auth_response = mem_alloc(session->mem, 43);
+		session->mschap.auth_response[0] = 'S';
+		session->mschap.auth_response[1] = '=';
+	    }
 
 	    u_char digest[SHA_DIGEST_LENGTH];
 
@@ -3304,6 +3310,11 @@ static void set_mschap_attributes(tac_session *session, enum token res, int nt_h
 		sha1v(digest, sizeof(digest), iov, 3);
 	    }
 
+	    if (eap) {
+		char *b = session->mschap.auth_response + 2;
+		dump_hex_mschap(digest, SHA_DIGEST_LENGTH, &b);
+		return;
+	    }
 	    dump_hex_mschap(digest, SHA_DIGEST_LENGTH, (char **) &data);
 	    data_len += 40;
 	    session->radius_data->data_len = data_len;

@@ -188,6 +188,7 @@ struct eap_session {
 #define EAP_F_AUTHZ_PENDING 0x400
 #define EAP_F_MD5           0x800
 #define EAP_F_TTLS_STARTED  0x1000
+#define EAP_F_TTLS_MSCHAP2_SUCCESS_SENT 0x2000
     struct eap_methods methods;	/* methods not offered yet */
 
     enum eap_tls_state tls_state;
