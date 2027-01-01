@@ -3354,6 +3354,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
     @unittest.skipUnless(LINUX, "the memory of the workers is read from /proc")
+    @needs_udp_diag
     def test_fragments_of_both_hellos_before_the_cookie_are_not_kept(self):
         """Fragments of both ClientHello messages that declare 16384 bytes, after the first fragment: OpenSSL keeps
         the first ClientHello of each handshake, and the worker collects the second one in the input that it made at
