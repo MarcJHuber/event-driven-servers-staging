@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">FTP Daemon (legacy, no longer maintained)</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: 0cf576b2744094436b1f4026f693e367ece9b7b4 $<br></span>
+<span class="releaseinfo">$Id: 07b0b9810fdbd493515f1b0d305d5d787fcab79f $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -1139,7 +1139,7 @@ rewrite "^/tmp/test/(..)$"      "/tmp/test"
 rewrite "^/tmp/test/../.*$"     "$0"                     L
 rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
 rewrite "^/tmp/test123"         "$0"                     R</pre>
-<p>For the <tt class="literal">Perm</tt> facts <tt class="literal">c</tt> and <tt class="literal">m</tt> of a directory entry other than <tt class="literal">.</tt>, <tt class="literal">MLSD</tt> applies the rules to the listed directory (the path after the rules) and the name of the entry. If the path of the listed directory is absolute, this is the path that the name gets after <tt class="literal">CWD</tt> into the directory. Thus a rule that matches its own result applies again to the path of the entry, as it does for <tt class="literal">MLST</tt> of the name after <tt class="literal">CWD</tt>. If the rules change the path of the entry to a relative path, the entry gets no <tt class="literal">c</tt> and no <tt class="literal">m</tt>, because a relative path has no fixed start directory. The entry <tt class="literal">.</tt> gets the facts of <tt class="literal">MLST</tt> of the listed directory.</p>
+<p>In an anonymous session, for the <tt class="literal">Perm</tt> facts <tt class="literal">c</tt> and <tt class="literal">m</tt> of a directory entry other than <tt class="literal">.</tt>, <tt class="literal">MLSD</tt> applies the rules to the listed directory (the path after the rules) and the name of the entry. If the path of the listed directory is absolute, this is the path that the name gets after <tt class="literal">CWD</tt> into the directory. Thus a rule that matches its own result applies again to the path of the entry, as it does for <tt class="literal">MLST</tt> of the name after <tt class="literal">CWD</tt>. If the rules change the path of the entry to a relative path, the entry gets no <tt class="literal">c</tt> and no <tt class="literal">m</tt>, because a relative path has no fixed start directory. The entry <tt class="literal">.</tt> gets the facts of <tt class="literal">MLST</tt> of the listed directory.</p>
 </div>
 <div class="section">
 <hr>

@@ -2,7 +2,7 @@ FTP Daemon (legacy, no longer maintained)
 
 Marc Huber
 
-   $Id: 0cf576b2744094436b1f4026f693e367ece9b7b4 $
+   $Id: 07b0b9810fdbd493515f1b0d305d5d787fcab79f $
      __________________________________________________________
 
    Table of Contents
@@ -747,16 +747,17 @@ rewrite "^/tmp/test/../.*$"     "$0"                     L
 rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
 rewrite "^/tmp/test123"         "$0"                     R
 
-   For the Perm facts c and m of a directory entry other than .,
-   MLSD applies the rules to the listed directory (the path after
-   the rules) and the name of the entry. If the path of the listed
-   directory is absolute, this is the path that the name gets
-   after CWD into the directory. Thus a rule that matches its own
-   result applies again to the path of the entry, as it does for
-   MLST of the name after CWD. If the rules change the path of the
-   entry to a relative path, the entry gets no c and no m, because
-   a relative path has no fixed start directory. The entry . gets
-   the facts of MLST of the listed directory.
+   In an anonymous session, for the Perm facts c and m of a
+   directory entry other than ., MLSD applies the rules to the
+   listed directory (the path after the rules) and the name of the
+   entry. If the path of the listed directory is absolute, this is
+   the path that the name gets after CWD into the directory. Thus
+   a rule that matches its own result applies again to the path of
+   the entry, as it does for MLST of the name after CWD. If the
+   rules change the path of the entry to a relative path, the
+   entry gets no c and no m, because a relative path has no fixed
+   start directory. The entry . gets the facts of MLST of the
+   listed directory.
      __________________________________________________________
 
 4.4. TLS support
