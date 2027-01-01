@@ -1662,6 +1662,12 @@ static void accept_control_tls(struct context *ctx, int cur)
 				X509_free(cert);
 				return;
 			    }
+			    if (errno != ENOENT) {	// only a missing file means "not listed"
+				report(NULL, LOG_ERR, ~0, "revocation check: %s: %s", crlfile, strerror(errno));
+				reject_conn(ctx, "crl-dir lookup failed", __func__, __LINE__);
+				X509_free(cert);
+				return;
+			    }
 			    i++;
 			    cer = sk_X509_value(chain, i);
 			} while (i < i_max);
