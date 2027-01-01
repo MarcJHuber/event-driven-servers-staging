@@ -10,6 +10,7 @@
 #include "misc/net.h"
 
 #define DTLS_PENDING_SECONDS 5	// one HelloRetryRequest round trip, and two resends of the ClientHello (1 s, 2 s)
+#define DTLS_PENDING_LIMIT 30	// seconds after its start: a handshake that waits ends, also when its client keeps sending
 #if defined(DTLS1_3_VERSION) && !defined(OPENSSL_IS_BORINGSSL)
 #define DTLS_PENDING		// a DTLS 1.3 handshake, or one of a ClientHello in fragments, waits for the ClientHello with the cookie in its worker
 #define DTLS_PENDING_MAX 256	// as the DTLS listener of OpenSSL, and at most a quarter of the descriptors

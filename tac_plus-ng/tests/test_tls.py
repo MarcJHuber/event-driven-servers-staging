@@ -3279,6 +3279,33 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         self.assertHandshakeEnds(self.daemon, s, 0.2)
 
     @needs_udp_diag
+    def test_handshake_that_waits_ends_at_its_time_limit(self):
+        """A resend of the first ClientHello keeps a handshake that waits, but it ends 30 s after its start: not
+        at the end of the 5 s before that (the resend at 26 s), and not later (the resend at 29 s)."""
+        hello = self.hello13()
+        limit = 30  # DTLS_PENDING_LIMIT
+        with self.client() as s:
+            me = s.getsockname()
+
+            def waiting():
+                return me in [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]
+
+            start = time.monotonic()
+            s.send(hello)
+            resends, ended = [2, 6, 10, 14, 18, 22, 26, 29], None
+            while time.monotonic() < start + limit + self.PENDING_LATE + 1:
+                time.sleep(0.2)
+                if not waiting():   # before the next resend: it would start a new handshake
+                    ended = time.monotonic() - start
+                    break
+                if resends and time.monotonic() >= start + resends[0]:
+                    s.send(hello)
+                    resends.pop(0)
+            self.assertIsNotNone(ended, "the handshake still waits %.1f s after its start" % (time.monotonic() - start))
+            self.assertGreater(ended, limit - 1, "the handshake ended before its limit")
+            self.assertLess(ended, limit + self.PENDING_LATE, "the handshake ended after its limit")
+
+    @needs_udp_diag
     def test_handshake_waits_after_the_hello_retry_request(self):
         """The last fragment of the first ClientHello comes after 3.5 s: the handshake waits 5 s after the
         HelloRetryRequest."""

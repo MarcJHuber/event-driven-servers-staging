@@ -1402,6 +1402,19 @@ static void crldir_lookup_error(void *arg __attribute__((unused)), const char *f
     report(NULL, LOG_ERR, ~0, "revocation check: %s: %s", file, strerror(err));
 }
 
+// A handshake that waits ends DTLS_PENDING_SECONDS from now, but not later than DTLS_PENDING_LIMIT seconds after its start
+static void dtls_pending_renew(struct context *ctx)
+{
+    long long left = (long long) (ctx->dtls_pending_since.tv_sec + DTLS_PENDING_LIMIT - io_now.tv_sec) * 1000000
+	+ ctx->dtls_pending_since.tv_usec - io_now.tv_usec;
+    if (left >= DTLS_PENDING_SECONDS * 1000000LL)
+	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+    else if (left > 0 && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx) {	// the rest of the time, not more
+	io_sched_pop(ctx->io, ctx);
+	io_sched_add(ctx->io, ctx, (void *) periodics_ctx, (time_t) (left / 1000000), (suseconds_t) (left % 1000000));
+    }
+}
+
 static void accept_control_tls(struct context *ctx, int cur)
 {
     const char *hint = "";
@@ -1423,7 +1436,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	return;
     }
     if (ctx->dtls_pending && renew)	// DTLS_PENDING_SECONDS after a resend of the first ClientHello
-	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+	dtls_pending_renew(ctx);
 #ifdef OPENSSL_IS_BORINGSSL
     if (expired)		// SSL_accept() sends the flight again itself
 	ctx->dtls_retransmitted = BISTATE_YES;
@@ -1439,7 +1452,7 @@ static void accept_control_tls(struct context *ctx, int cur)
 	case SSL_ERROR_WANT_READ:
 	    // the first HelloRetryRequest, or one that waited, is sent: DTLS_PENDING_SECONDS after it
 	    if (ctx->dtls_pending && (waited || (!out && ctx->dtls_gate.out)))
-		io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+		dtls_pending_renew(ctx);
 	    dtls_timer_set(ctx);
 	    io_set_i(ctx->io, cur);
 	    return;
@@ -2999,6 +3012,7 @@ static void accept_control_check_tls_final(struct context *ctx)
 #ifdef DTLS_PENDING
 		if (ctx->dtls_pending) {	// the HelloRetryRequest with the cookie, then the second ClientHello: one SSL object
 		    SSL_set_options(ctx->tls, SSL_OP_COOKIE_EXCHANGE);
+		    ctx->dtls_pending_since = io_now;
 		    ctx->dtls_gate.closed = dtls_gate_closed;
 		    ctx->dtls_gate.dropped = dtls_gate_dropped;
 		    ctx->dtls_gate.arg = ctx;
