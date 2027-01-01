@@ -1235,7 +1235,11 @@ int tls_data_has_cert(struct tls_data *tls_data)
 static char *san_value(mem_t *mem, const ASN1_STRING *s)
 {
     const u_char *d = ASN1_STRING_get0_data(s);
+#if OPENSSL_VERSION_NUMBER < 0x40100000
     int len = ASN1_STRING_length(s);
+#else
+    int len = ASN1_STRING_get_length(s);
+#endif
     for (int i = 0; i < len; i++)
 	if (d[i] < 0x20 || d[i] == 0x7f)
 	    return NULL;

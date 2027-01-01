@@ -618,9 +618,14 @@ static char *eap_copy_identity(const u_char *data, size_t len, int lowercase)
  */
 static char *eap_cert_cn(tac_session *session, X509 *cert)
 {
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+    /* OpenSSL 1.1 X509_NAME_get_index_by_NID() takes a non-const name. */
     X509_NAME *subject;
-    X509_NAME_ENTRY *entry;
-    ASN1_STRING *data;
+#else
+    const X509_NAME *subject;
+#endif
+    const X509_NAME_ENTRY *entry;
+    const ASN1_STRING *data;
     unsigned char *utf8 = NULL;
     char *identity;
     int idx, utf8_len;
@@ -680,8 +685,12 @@ static char *eap_cert_san(X509 *cert, int *found)
 	if (gn->type != GEN_DNS)
 	    continue;
 	*found = 1;
-	identity = eap_copy_identity(ASN1_STRING_get0_data(gn->d.dNSName),
-				     (size_t) ASN1_STRING_length(gn->d.dNSName), 1);
+#if OPENSSL_VERSION_NUMBER < 0x40100000
+	size_t len = (size_t) ASN1_STRING_length(gn->d.dNSName);
+#else
+	size_t len = ASN1_STRING_get_length(gn->d.dNSName);
+#endif
+	identity = eap_copy_identity(ASN1_STRING_get0_data(gn->d.dNSName), len, 1);
 	break;
     }
 
