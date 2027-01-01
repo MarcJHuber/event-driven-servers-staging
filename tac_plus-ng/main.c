@@ -2144,6 +2144,8 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
     ctx->last_io = io_now.tv_sec;
     ctx->sock = s;
     io_register(ctx->io, ctx->sock, ctx);
+    io_set_cb_h(ctx->io, ctx->sock, (void *) cleanup);	// before the device lookup: a reset while it waits ends the context
+    io_set_cb_e(ctx->io, ctx->sock, (void *) cleanup);
 #if defined(WITH_SSL) && !defined(OPENSSL_IS_BORINGSSL)
     if (first == DTLS_FIRST_COOKIE)
 	ctx->dtls_cookie_at = sd_ext->dtls_cookie_at;
@@ -2253,8 +2255,6 @@ static void complete_host_mavis(struct context *ctx)
 #ifdef WITH_SSL
     io_set_cb_i(ctx->io, ctx->sock, (void *) accept_control_check_tls);
     io_set_cb_o(ctx->io, ctx->sock, (void *) accept_control_check_tls);
-    io_set_cb_h(ctx->io, ctx->sock, (void *) cleanup);
-    io_set_cb_e(ctx->io, ctx->sock, (void *) cleanup);
     io_sched_add(ctx->io, ctx, (void *) periodics_ctx, 60, 0);
     io_set_i(ctx->io, ctx->sock);
     if (ctx->udp)
