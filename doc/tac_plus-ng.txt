@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: fe56ab8e6532e5e7008bb369e756fdc33d21f9be $
+   $Id: 6f69a03ecda2da62e6c5b09e8be5ff992a7de976 $
      __________________________________________________________
 
    Table of Contents
@@ -2333,10 +2333,12 @@ mavis format custom_0 = "${server.address} ${server.port}"
        If you're using a PKCS#11 provider this is where you place
        the cert chain url (needs to start with pkcs11:
        Set it in the same realm as tls cert-file. A realm without
-       a certificate uses the TLS context of its parent. A tls
-       cert-chain in a realm without a certificate is a
-       configuration error: -P reports it, and the running daemon
-       has no certificate TLS for that realm.
+       a certificate uses the TLS context of its parent, or
+       contexts of its own with the certificate of the parent (see
+       tls ca-file and tls ciphers). A tls cert-chain in a realm
+       without a certificate is a configuration error: -P reports
+       it, and the running daemon has no certificate TLS for that
+       realm.
      * tls key-file = key-file
        Specifies the private part (the key) of a TLS server
        certificate in PEM format.
@@ -2350,6 +2352,13 @@ mavis format custom_0 = "${server.address} ${server.port}"
        Accept expired certificates.
      * tls verify-depth = depth
        Sets TLS verification depth.
+       A realm that uses the TLS contexts of its parent (see tls
+       ciphers) cannot apply a tls verify-depth of its own. The
+       contexts have the depth of the realm that made them. If the
+       depth of such a realm is a different value, the daemon logs
+       a warning at start, and -P prints it, for example realm
+       lab: "tls verify-depth" has no effect: the realm uses the
+       TLS contexts of realm default.
      * tls ca-file = cafile
        Specifies a file with the CAs to use for client
        verification.
@@ -2371,8 +2380,8 @@ mavis format custom_0 = "${server.address} ${server.port}"
        certificate, the key and the chain of the parent, and the
        CAs of this file. The other TLS settings of these contexts
        come from the realm, as for a realm with a certificate of
-       its own. For example, tls ciphers has the default value if
-       the realm does not set it.
+       its own. For example, a realm that does not set tls ciphers
+       takes the list of its parent.
      * tls crl-dir = directory
        Turns on a revocation check of client certificates. The
        daemon does not read CRL files. It looks for a file with
@@ -2532,8 +2541,58 @@ mavis format custom_0 = "${server.address} ${server.port}"
        the daemon examines the next name. If no name selects a
        device, the daemon uses the device of the peer address.
        With no, a name selects the device from any peer address.
+     * tls ciphers = string
+       Sets the ciphers of TLS 1.2 and DTLS 1.2, as an OpenSSL
+       cipher list (see openssl ciphers). TLS 1.3 uses tls
+       cipher-suites. The list can set @SECLEVEL. Without it, the
+       security level is 2. The default realm has this default
+       list:
+       ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:E
+       CDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-ECDS
+       A-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA
+       -AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-
+       AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-PSK-CHACHA20-PO
+       LY1305. A realm that does not set tls ciphers takes the
+       list of its parent. The TLS contexts of the realm and its
+       EAP-TLS context use this list. A list that OpenSSL refuses
+       is a TLS setup error of the realm.
+       A realm without a certificate of its own and without a tls
+       ca-file of its own uses the TLS contexts of its parent. If
+       such a realm sets tls ciphers or tls cipher-suites, it gets
+       TLS contexts of its own. They have the certificate, the key
+       and the chain of the parent, the CAs of the parent, and the
+       lists of the realm. The other TLS settings of these
+       contexts come from the realm, as for a realm with a
+       certificate of its own.
+       This changes the behavior. In older versions, a realm that
+       did not set a list had the default list, not the list of
+       its parent. A realm with only lists of its own (no
+       certificate and no tls ca-file) used the TLS contexts of
+       its parent, so its lists had no effect.
+       TLS 1.2 PSK and DTLS 1.2 PSK need a PSK cipher in this
+       list, for example ECDHE-PSK-CHACHA20-POLY1305 of the
+       default list. Thus a list of the parent without a PSK
+       cipher stops TLS 1.2 PSK in a child realm that does not set
+       its own list. The daemon sets no DH parameters, so a
+       DHE-PSK cipher cannot work. The security level can also
+       refuse a PSK cipher, for example level 3 refuses the PSK
+       ciphers without forward secrecy. If the list of a realm
+       with tls psk = yes has no PSK cipher that can work, the
+       daemon logs a warning at start, and -P prints it, for
+       example realm lab: "tls ciphers" (inherited from realm
+       default) has no usable PSK cipher: TLS 1.2 and DTLS 1.2 PSK
+       cannot work. TLS 1.3 PSK does not use this list.
      * tls cipher-suites = string
-       tls key-exchange = string
+       Sets the cipher suites of TLS 1.3 and DTLS 1.3, as an
+       OpenSSL list of TLS 1.3 cipher suites. The default realm
+       has this default list:
+       TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES
+       _128_GCM_SHA256. A realm that does not set tls
+       cipher-suites takes the list of its parent. A realm with a
+       list of its own gets TLS contexts of its own, as for tls
+       ciphers. The EAP-TLS context does not use this list,
+       because EAP-TLS uses only TLS 1.2.
+     * tls key-exchange = string
        tls dhe = string
        tls groups = string
        tls supported-groups = string
