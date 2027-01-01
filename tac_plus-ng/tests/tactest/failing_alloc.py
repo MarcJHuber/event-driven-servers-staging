@@ -1,4 +1,4 @@
-"""tactest/failing_alloc.c (LD_PRELOAD): one failed calloc(), malloc() or realloc() in a worker of the daemon."""
+"""tactest/failing_alloc.c (LD_PRELOAD): one failed calloc(), malloc(), realloc() or RAND_bytes() in a worker of the daemon."""
 
 import os
 import re
@@ -10,6 +10,7 @@ import time
 import unittest
 from unittest import mock
 
+from . import elf_imports
 from .daemon import LINUX, binary, complete_lines, sanitizers
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "failing_alloc.c")
@@ -19,13 +20,20 @@ def _cc():
     return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
 
-def cannot_fail_alloc(program):
-    """Why the wrapper cannot fail an allocation of program here, or None."""
+def cannot_fail_alloc(program, func="calloc"):
+    """Why the wrapper cannot fail a func() call of program here, or None."""
     if not LINUX:
         return "LD_PRELOAD of a Linux build"
     if not _cc():
         return "no C compiler for the LD_PRELOAD wrapper"
-    return allocator_before_preload(program)
+    return rand_before_preload(program) if func == "RAND_bytes" else allocator_before_preload(program)
+
+
+def rand_before_preload(program):
+    """Why LD_PRELOAD cannot replace RAND_bytes() of program, or None: a static libcrypto has it in the program."""
+    if "RAND_bytes" in elf_imports(binary(program)):
+        return None
+    return "%s does not import RAND_bytes(), so it comes before LD_PRELOAD" % program
 
 
 def allocator_before_preload(program):
@@ -47,11 +55,13 @@ def allocator_before_preload(program):
 class FailingAlloc:
     """After arm(), the nth func() call ("calloc", "malloc" or "realloc") of size bytes in a worker returns NULL.
 
+    With func "RAND_bytes", the call returns 0.
+
     Start the daemon inside environ(). The constructor skips the test where the wrapper cannot work.
     """
 
     def __init__(self, func, size, program="tac_plus-ng", nth=1):
-        why = cannot_fail_alloc(program)
+        why = cannot_fail_alloc(program, func)
         if why:
             raise unittest.SkipTest(why)
         cc = _cc()

@@ -1,7 +1,7 @@
-/* LD_PRELOAD for the daemon: one failed calloc(), malloc() or realloc() in a worker.
+/* LD_PRELOAD for the daemon: one failed calloc(), malloc(), realloc() or RAND_bytes() in a worker.
  *
  * Environment:
- *   FAIL_ALLOC_FUNC    calloc, malloc or realloc
+ *   FAIL_ALLOC_FUNC    calloc, malloc, realloc or RAND_bytes
  *   FAIL_ALLOC_SIZE    the number of bytes of the call that fails (nmemb * size for calloc)
  *   FAIL_ALLOC_ARM     the test creates this file; the Nth such call of a process while it exists removes it and returns NULL
  *   FAIL_ALLOC_NTH     N (unset: 1)
@@ -97,6 +97,16 @@ void *realloc(void *ptr, size_t size)
     if (take("realloc", size))
 	return NULL;
     return real_realloc(ptr, size);
+}
+
+int RAND_bytes(unsigned char *buf, int num)
+{
+    static int (*real)(unsigned char *, int);
+    if (num >= 0 && take("RAND_bytes", (size_t) num))
+	return 0;
+    if (!real)
+	real = (int (*)(unsigned char *, int)) dlsym(RTLD_NEXT, "RAND_bytes");
+    return real ? real(buf, num) : 0;
 }
 
 void exit(int code)
