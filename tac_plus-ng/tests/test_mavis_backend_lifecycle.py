@@ -172,6 +172,22 @@ answer(av)
 os._exit(0)
 """
 
+# answers ACK, closes stdout, and ends after the end of stdin and the start of the next child: the module takes it as
+# ended and forks the next child before it ends, so only the prune of a later retire or periodics() can reap it
+ENDS_AFTER_STDIN = START + r"""
+request, answer = (mt_request, mt_answer) if mode == "mt" else (plain_request, plain_answer)
+av = request()
+av[b"6"] = b"ACK"
+answer(av)
+os.close(1)
+while os.read(0, 4096):
+    pass
+deadline = time.monotonic() + 30
+while children() <= nth and time.monotonic() < deadline:
+    time.sleep(0.01)
+os._exit(0)
+"""
+
 # writes "<pid> <user>" to <argv[1]>/journal for each request; the first child ends without an answer when the test
 # created <argv[1]>/go, later children answer ACK
 JOURNAL = r"""
@@ -627,30 +643,49 @@ class ChildList(Lifecycle):
     reap, and the worker reaps each ended child."""
 
     def check(self, module, mode):
-        d = self.start(module, ENDS_AFTER_ANSWER, mode)
+        d = self.start(module, ENDS_AFTER_STDIN, mode)
         for _ in range(4):
             with d.connect() as c:
                 self.assertEqual(c.pap("alice", "pw").status_name, "PASS")
         # the last child ends after its answer: wait until the worker started the next one, which runs
-        ended = self.wait_for_pids(5)[:4]
-        for pid in ended:
+        pids = self.wait_for_pids(5)
+        # the test checks the child that runs
+        for pid in pids:
             d.baseline.forget(pid)
         (worker,) = d.workers()
-        # a zombie child has an entry until the next reap (the next fork, or periodics() each 2 s)
+
+        def unreaped(pid):
+            try:
+                return ppid(pid) == worker
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+
+        # the prune of a later retire or periodics() (each 2 s) reaps each ended child, the last one only periodics();
+        # the running child stays. No SIGSTOP in this wait: a stop and a continue restart the poll timeout of the
+        # worker.
         deadline = time.monotonic() + 10
+        while len(list(filter(unreaped, pids))) > 1:
+            self.assertLess(time.monotonic(), deadline, "the worker did not reap: %s" % list(filter(unreaped, pids)))
+            time.sleep(0.05)
+        last = list(filter(unreaped, pids))
+        self.assertEqual(len(last), 1, "no child of %s runs" % pids)
+        with open("/proc/%d/stat" % last[0]) as f:
+            self.assertNotEqual(f.read().rsplit(")", 1)[1].split()[0], "Z", "the back-end %d ended" % last[0])
+        # a sixth back-end: a back-end that runs ended, and the prune at its retire could stand in for periodics()
+        self.assertEqual(len(self.pids()), 5, self.pids())
+        # the entry goes in the same step as the reap: a stop can come between the two
+        deadline = time.monotonic() + 2
         while True:
             sigstop(worker)
             try:
                 listed = io_child_list(worker)
-                unreaped = [p for p in listed if os.path.exists("/proc/%d" % p) and ppid(p) == worker]
             finally:
                 os.kill(worker, signal.SIGCONT)
-            self.assertEqual(listed, unreaped, "an entry names no unreaped child of the worker")
-            if sorted(set(listed) & set(ended)) == [] or time.monotonic() > deadline:
+            if listed == last or time.monotonic() > deadline:
                 break
-            time.sleep(0.1)
-        self.assertEqual(sorted(set(listed) & set(ended)), [])
-        self.assertEqual(len(listed), 1, listed)
+            time.sleep(0.05)
+        self.assertEqual(listed, [p for p in listed if unreaped(p)], "an entry names no unreaped child of the worker")
+        self.assertEqual(listed, last)
 
     def test_external(self):
         self.check("external", "plain")
