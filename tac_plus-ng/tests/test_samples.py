@@ -14,6 +14,7 @@ own when a cached answer could hide what it checks.
 
 import hashlib
 import os
+import re
 import shutil
 import ssl
 import struct
@@ -400,6 +401,18 @@ class DemoDatabaseSample(DaemonTestCase):
         self.assertEqual(cisco_avpairs(r)[0], "shell:priv-lvl=15")
         r = self.radius("demo").access_request("dave", "wrong", message_authenticator=True)
         self.assertEqual((r.code_name, r.get(radius.REPLY_MESSAGE)), ("Access-Reject", [b"Permission denied.\n"]))
+
+
+class DemoDatabaseEmbeddedConfig(unittest.TestCase):
+    def test_listeners_of_the_sample(self):
+        """The configuration in the demo database scripts has the listeners of the sample, also the RADIUS one."""
+        listeners = re.compile(r"^\s*listen\s*\{.*$", re.M)
+        with open(sample.path("sample/tac_plus-ng-demo-database.cfg")) as f:
+            expected = [m.group().strip() for m in listeners.finditer(f.read())]
+        self.assertIn("aaa.protocol = radius.udp", " ".join(expected))
+        for script in ("perl/mavis_tacplus-ng-demo-database.pl", "python/mavis_tacplus_demo_database.py"):
+            with self.subTest(script=script), open(os.path.join(SOURCE, "mavis", script)) as f:
+                self.assertEqual([m.group().strip() for m in listeners.finditer(f.read())], expected)
 
 
 class DemoPamSample(DaemonTestCase):
