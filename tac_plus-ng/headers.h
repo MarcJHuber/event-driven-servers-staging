@@ -101,6 +101,7 @@
 #include "mavis/set_proctitle.h"
 #include "mavis/mavis.h"
 #include "misc/net.h"
+#include "misc/dtls.h"
 
 #ifdef WITH_DNS
 #include "misc/io_dns_revmap.h"
@@ -887,8 +888,7 @@ struct context {
     struct tls_data *tls_data;
     ssize_t tls_hello_peeked;	// > 0 while the daemon waits for the rest of the first TLS record
     BIO *rbio;
-    uint64_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
-    uint64_t dtls_bytes_out;
+    struct dtls_gate dtls_gate;	// while dtls_pending: the bytes from the peer, and those to it
     time_t dtls_cookie_at;	// DTLSv1_listen() checks the cookie with the keys of this time (dtls_hello_check())
 #endif
     u_int tls_versions;

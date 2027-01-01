@@ -54,6 +54,7 @@ import syslog
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -2959,6 +2960,37 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         self.assertEqual([t for t in totals if t[0] > t[1]], [], "(bytes to the client, bytes from it): %s" % totals)
         if max(len(r) for r in out) <= len(hello):
             self.skipTest("the HelloRetryRequest is not larger than the ClientHello of these options")
+
+    @needs_udp_diag
+    def test_hello_retry_request_above_the_hello_is_not_sent(self):
+        """One ClientHello, then nothing for some seconds. A HelloRetryRequest not larger than the ClientHello goes out
+        once. One that is larger is lost, and the debug log tells it. In both cases the handshake ends."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        small = ["-groups", "X25519", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-no_ticket", "-sigalgs",
+                 "ECDSA+SHA256", "-noservername"]
+        for name, options in (("one key share", ["-groups", "X25519"]), ("smallest", small)):
+            with self.subTest(name):
+                hello = dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3", options=options)
+                with open(d.stderr_path) as f:
+                    f.seek(0, os.SEEK_END)
+                    s = self.client(d)
+                    replies = self.replies(hello, s, wait=self.PENDING_SECONDS)
+                    self.assertHandshakeEnds(d, s, self.PENDING_LATE)
+                    log = f.read()
+                if name == "one key share":
+                    self.assertEqual(len(replies), 1, [len(r) for r in replies])
+                    self.assertHelloRetryRequest(replies[0])
+                    self.assertLessEqual(len(replies[0]), len(hello))
+                    self.assertNotIn("bytes not sent before the cookie", log)
+                    continue
+                if replies:
+                    self.assertEqual(len(replies), 1, [len(r) for r in replies])
+                    self.assertHelloRetryRequest(replies[0])
+                    self.assertLessEqual(len(replies[0]), len(hello), "a HelloRetryRequest larger than the ClientHello")
+                    self.skipTest("the HelloRetryRequest is not larger than the ClientHello of these options")
+                dropped = re.search(r"DTLS handshake of 127\.0\.0\.1: (\d+) bytes not sent before the cookie", log)
+                self.assertTrue(dropped, log)
+                self.assertGreater(int(dropped.group(1)), len(hello))
 
     @needs_udp_diag
     def test_handshake_without_the_cookie_ends(self):
@@ -6407,6 +6439,156 @@ class TlsSetupError(TlsTestCase):
             self.connect(daemon=d, listener="tls", tls=ctx, server_hostname="child.tactest", timeout=10.0)
         self.assertEqual(cm.exception.reason, "TLSV1_UNRECOGNIZED_NAME", cm.exception)
         self.assertTrue(self.connect_tls(daemon=d).pap("alice", "alicepw").ok)
+
+
+class TlsFileErrorTexts(TlsTestCase):
+    """"-P" names the directive, the file and the OpenSSL function of the first TLS file that does not load.
+
+    The checks run in this order: ca-file, key, certificate, cert-chain, and last the key check.
+    """
+
+    BODY = None
+    CLIENTS = {}
+
+    def test_first_error_of_each_file(self):
+        missing = self.ca.path("missing.pem")
+        garbage = self.ca.path("garbage.pem")
+        with open(garbage, "w") as f:
+            f.write("not a PEM file\n")
+        encrypted = self.ca.path("encrypted.key")
+        subprocess.run(["openssl", "pkey", "-in", self.ca.server[1], "-out", encrypted, "-aes256", "-passout", "pass:right"],
+                       check=True, stdout=subprocess.DEVNULL)
+        crt, key = self.ca.server
+        other = self.ca.issue("other-key", "/CN=other.tactest")
+        combined = self.ca.path("combined.pem")     # the certificate of the server and another key
+        with open(combined, "w") as out:
+            for path in (crt, other[1]):
+                with open(path) as pem:
+                    out.write(pem.read())
+        cases = (
+            (dict(cert=crt, key=missing), 'tls key-file "%s": SSL_CTX_use_PrivateKey_file: ' % missing),
+            (dict(cert=crt, key=garbage), 'tls key-file "%s": SSL_CTX_use_PrivateKey_file: ' % garbage),
+            (dict(cert=crt, key=encrypted, passphrase="wrong"), 'tls key-file "%s": SSL_CTX_use_PrivateKey_file: ' % encrypted),
+            (dict(cert=garbage, key=key), 'tls cert-file "%s": SSL_CTX_use_certificate_chain_file: ' % garbage),
+            (dict(cert=missing, key=key), 'tls cert-file "%s": SSL_CTX_use_certificate_chain_file: ' % missing),
+            (dict(cert=crt, key=key, ca=missing), 'tls ca-file "%s": SSL_CTX_load_verify_locations: ' % missing),
+            (dict(cert=crt, key=key, chain=missing), 'tls cert-chain "%s": ' % missing),
+            (dict(cert=crt, key=key, chain=garbage), 'tls cert-chain "%s": ' % garbage),
+            (dict(cert=crt, key=other[1]), 'tls cert-file "%s" and tls key-file "%s": SSL_CTX_check_private_key: ' % (crt, other[1])),
+            (dict(cert=combined, key=combined), 'tls cert-file "%s": SSL_CTX_check_private_key: ' % combined),
+            (dict(cert=garbage, key=garbage), 'tls cert-file "%s": SSL_CTX_use_PrivateKey_file: ' % garbage),
+            # the order of the checks
+            (dict(cert=garbage, key=garbage, ca=missing), 'tls ca-file "%s": SSL_CTX_load_verify_locations: ' % missing),
+            (dict(cert=garbage, key=other[1]), 'tls cert-file "%s": SSL_CTX_use_certificate_chain_file: ' % garbage),
+            (dict(cert=missing, key=garbage), 'tls key-file "%s": SSL_CTX_use_PrivateKey_file: ' % garbage),
+            (dict(cert=crt, key=other[1], chain=missing), 'tls cert-chain "%s": ' % missing),
+        )
+        for kw, text in cases:
+            with self.subTest(**kw):
+                code, out = parse_realm(self.ca, tls_realm(**kw))
+                self.assertEqual(code, 78, out[-500:])
+                lines = [line for line in out.splitlines() if "realm default: " in line]
+                self.assertEqual(len(lines), 1, out[-800:])
+                head, _, reason = lines[0].partition("realm default: " + text)
+                self.assertTrue(_, lines[0])
+                self.assertTrue(reason.strip(), "no OpenSSL reason: " + lines[0])
+                self.assertNotIn("error:00000000", reason, "the OpenSSL error of the failure is gone")
+
+    def test_encrypted_key_with_its_passphrase(self):
+        encrypted = self.ca.path("encrypted-right.key")
+        subprocess.run(["openssl", "pkey", "-in", self.ca.server[1], "-out", encrypted, "-aes256", "-passout", "pass:right"],
+                       check=True, stdout=subprocess.DEVNULL)
+        code, out = parse_realm(self.ca, tls_realm(cert=self.ca.server[0], key=encrypted, passphrase="right"))
+        self.assertEqual(code, 0, out[-500:])
+
+
+class CrlDirRevocation(TlsTestCase):
+    """"tls crl-dir": a file <crl-dir>/<AKI>/<serial> refuses the peer certificate, or a CA certificate the peer sends.
+
+    Without an AKI, an MD5 of the issuer name takes the place of the AKI. With debug NET, the worker logs the subject,
+    the AKI, the issuer and the path of each check.
+    """
+
+    LISTEN = {"tls": "tls = yes"}
+    BODY = None
+    CLIENTS = {"certnas": "/CN=certnas.tactest", "revoked": "/CN=certnas.tactest",
+               "no_aki": ("/CN=certnas.tactest", None, None)}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sub = cls.ca.issue("sub", "/O=tactest/CN=tactest sub", ca=True)
+        cls.other_sub = cls.ca.issue("other-sub", "/O=tactest/CN=tactest other sub", ca=True)
+        for name, sub in (("under_sub", cls.sub), ("under_other_sub", cls.other_sub)):
+            crt, key = cls.ca.issue(name, "/CN=certnas.tactest", issuer=sub)
+            chain = cls.ca.path(name + "-chain.crt")
+            with open(chain, "w") as out:
+                for path in (crt, sub[0]):
+                    with open(path) as pem:
+                        out.write(pem.read())
+            cls.certs[name] = (chain, key)
+
+    def start(self):
+        d = self.start_daemon(TLS_REALM % self.paths + '\ttls crl-dir = "$tmp/crl"\n' + REJECT_LOG + POLICY,
+                              listen=self.LISTEN, debug=1 << 14)      # DEBUG_NET: the lines of the checks to stderr
+        for cert in (self.certs["revoked"], self.sub):
+            revoke(types.SimpleNamespace(daemon=d), cert)
+        return d
+
+    def outcome(self, d, client):
+        """(msgid, ${hint}) of the connection of client."""
+        offset = d.log_end("connection")
+        try:
+            self.connect_tls(client=client, daemon=d).pap("alice", "alicepw")
+        except (OSError, ssl.SSLError, tacacs.Closed):
+            pass    # TLS 1.3: the refusal comes after the handshake
+        for line in d.wait_log("connection", "CONN-", offset=offset).splitlines():
+            fields = line.split("\t")
+            msgid = fields[0].rsplit(" ", 1)[1]
+            if msgid in ("CONN-START", "CONN-REJECT"):
+                return msgid, fields[-1]
+
+    def checks(self, d, offset):
+        """The "revocation check:" paths in stderr after offset."""
+        with open(d.stderr_path, errors="replace") as f:
+            f.seek(offset)
+            return re.findall(r"revocation check: (\S+)", f.read())
+
+    def test_revoked_peer_and_ca_certificates(self):
+        d = self.start()
+        for client, want in (("certnas", ("CONN-START", "")), ("revoked", ("CONN-REJECT", "peer cert revoked")),
+                             ("under_sub", ("CONN-REJECT", "ca cert revoked")), ("under_other_sub", ("CONN-START", ""))):
+            with self.subTest(client=client):
+                self.assertEqual(self.outcome(d, client), want)
+
+    def test_debug_lines_of_the_checks(self):
+        """The peer certificate and the CA it sends: subject, AKI, issuer and path of each, in this order."""
+        d = self.start()
+        offset = os.path.getsize(d.stderr_path)
+        self.assertEqual(self.outcome(d, "under_other_sub"), ("CONN-START", ""))
+        with open(d.stderr_path, errors="replace") as f:
+            f.seek(offset)
+            text = f.read()
+        found = re.findall(r"(cert subject|cert issuer AKI|cert issuer|revocation check): (.*)", text)
+        self.assertEqual([k for k, _ in found], ["cert subject", "cert issuer AKI", "cert issuer", "revocation check"] * 2, text[-2000:])
+        subject, aki, issuer, path = (v for _, v in found[:4])
+        self.assertIn("CN = certnas.tactest", subject)
+        self.assertIn("CN = tactest other sub", issuer)
+        self.assertEqual(os.path.dirname(path), os.path.join(d.tmp, "crl", aki))
+        self.assertIn("CN = tactest other sub", found[4][1])
+        self.assertIn("CN = tactest root", found[6][1])
+        self.assertEqual(os.path.dirname(found[7][1]), os.path.join(d.tmp, "crl", found[5][1]))
+
+    def test_issuer_digest_without_an_aki(self):
+        """The path that the debug line names refuses the next connection of the certificate."""
+        d = self.start()
+        offset = os.path.getsize(d.stderr_path)
+        self.assertEqual(self.outcome(d, "no_aki"), ("CONN-START", ""))
+        path = self.checks(d, offset)[0]    # then the root, which the client sends too
+        self.assertRegex(os.path.basename(os.path.dirname(path)), "^[0-9a-f]{32}$")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        self.assertEqual(self.outcome(d, "no_aki"), ("CONN-REJECT", "peer cert revoked"))
 
 
 class CipherSecurityLevel(TlsTestCase):
