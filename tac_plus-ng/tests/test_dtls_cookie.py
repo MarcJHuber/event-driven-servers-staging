@@ -1,5 +1,6 @@
 """The DTLS cookie, HelloVerifyRequest and first-datagram decision of libmavis (dtls_cookie_make, dtls_cookie_check,
-dtls_make_hvr, dtls_hello_classify, dtls_hello_only), called in the installed libmavis.so.
+dtls_make_hvr, dtls_hello_classify, dtls_hello_only), and the read BIO of a DTLS server (dtls_rbio_new, dtls_rbio_write,
+dtls_pending_input_new, dtls_pending_done), called in the installed libmavis.so.
 
 The cookie (RFC 6347 4.2.1) is an HMAC-SHA256 of the address and port of the peer and of the local socket. Its key is
 an HMAC-SHA256 of the 60-second period of the time, with the secret as the key. The tests compute the same values with
@@ -98,6 +99,16 @@ def library():
     lib.dtls_hello_only.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
     lib.dtls_hello_classify.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, COOKIE_VALID, CAN_WAIT, ctypes.c_void_p,
                                         ctypes.POINTER(DtlsHello), ctypes.POINTER(ctypes.c_int))
+    lib.dtls_rbio_new.restype = ctypes.c_void_p
+    lib.dtls_rbio_write.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+    lib.BIO_read.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+    lib.BIO_ctrl.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p)
+    lib.BIO_ctrl.restype = ctypes.c_long
+    lib.BIO_free.argtypes = (ctypes.c_void_p,)
+    lib.OpenSSL_version_num.restype = ctypes.c_ulong
+    if "dtls1.3" in features():
+        lib.dtls_pending_input_new.restype = ctypes.c_void_p
+        lib.dtls_pending_done.argtypes = (ctypes.POINTER(ctypes.c_void_p),)
     return lib
 
 
@@ -328,9 +339,9 @@ def fragment(msg_type, data, msg_len, offset, msg_seq=0):
             + len(data).to_bytes(3, "big") + data)
 
 
-def record(body, content_type=22, epoch=0, version=b"\xfe\xfd"):
+def record(body, content_type=22, epoch=0, version=b"\xfe\xfd", seq=0):
     """A DTLS 1.2 record (RFC 6347 4.1)."""
-    return bytes([content_type]) + version + struct.pack("!H", epoch) + bytes(6) + struct.pack("!H", len(body)) + body
+    return bytes([content_type]) + version + struct.pack("!H", epoch) + seq.to_bytes(6, "big") + struct.pack("!H", len(body)) + body
 
 
 class HelloOnly(unittest.TestCase):
@@ -378,3 +389,269 @@ class HelloOnly(unittest.TestCase):
                            ("first fragment that does not parse", record(fragment(1, b"\x03\x03" + body[2:40], n, 0)))):
             with self.subTest(name):
                 self.assertEqual(self.only(data), 0)
+
+
+def hello_body(size, first=b"\xfe\xfd"):
+    """The body of a ClientHello of client_hello() with a padding extension to size bytes; first: its first bytes."""
+    body = client_hello()[25:]
+    ext, pad = body[-17:], size - len(body) - 4     # supported_versions and supported_groups
+    body = body[:-19] + struct.pack("!H", len(ext) + 4 + pad) + ext + struct.pack("!HH", 21, pad) + bytes(pad)
+    return first + body[len(first):]
+
+
+BIO_CTRL_PENDING = 10
+FRAGMENT_MAX = 500          # DTLS_PENDING_FRAGMENT_MAX: a record of the feed holds at most 512 bytes
+QUEUE_MAX = 66              # DTLS_PENDING_QUEUE_MAX
+
+
+class RbioCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = library()
+
+    def bio(self):
+        b = self.lib.dtls_rbio_new()
+        self.assertTrue(b)
+        self.addCleanup(self.lib.BIO_free, b)
+        return b
+
+    def write(self, bio, data, state=None, waiting=1):
+        """(result, the datagram after the call: the renumber step changes it in place)"""
+        buf = ctypes.create_string_buffer(data, len(data))
+        return self.lib.dtls_rbio_write(bio, state, waiting, buf, len(data)), buf.raw
+
+    def read(self, bio):
+        """The datagrams in the BIO."""
+        out, buf = [], ctypes.create_string_buffer(65536)
+        while self.lib.BIO_ctrl(bio, BIO_CTRL_PENDING, 0, None):
+            n = self.lib.BIO_read(bio, buf, len(buf))
+            self.assertGreater(n, 0)
+            out.append(buf.raw[:n])
+        return out
+
+
+class RbioWrite(RbioCase):
+    """dtls_rbio_write() without an input state: each datagram goes into the read BIO as it is."""
+
+    def test_datagrams_as_they_are(self):
+        bio = self.bio()
+        hello = client_hello()
+        datagrams = [hello, record(b"\x02\x28", content_type=21), b"\x2c\x00\x07\x00\x20" + bytes(32)]
+        for d in datagrams:
+            self.assertEqual(self.write(bio, d, waiting=0), (1, d))
+        self.assertEqual(self.write(bio, b"", waiting=0)[0], 0, "an empty datagram")
+        if self.lib.OpenSSL_version_num() < 0x30200000:
+            self.skipTest("BIO_s_mem() before OpenSSL 3.2: no datagram boundaries")
+        self.assertEqual(self.read(bio), datagrams, "BIO_s_dgram_mem(): one read for each datagram")
+
+    def test_waiting_without_state(self):
+        self.assertEqual(self.write(self.bio(), client_hello(), waiting=1)[0], -1)
+
+
+class PendingInput(RbioCase):
+    """The input of a handshake that waits for its cookie (dtls_rbio_write()). OpenSSL reads only records that the
+    feed writes: one record with one ClientHello fragment of at most 500 bytes in each BIO datagram, with the record
+    sequence numbers of the feed from 0 up."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if "dtls1.3" not in features():
+            raise unittest.SkipTest("libmavis built without DTLS 1.3 (OpenSSL 4.1 or later): no handshake waits")
+
+    def state(self):
+        p = ctypes.c_void_p(self.lib.dtls_pending_input_new())
+        self.assertTrue(p)
+        self.addCleanup(self.lib.dtls_pending_done, ctypes.byref(p))
+        return p
+
+    def feed(self, bio, state, *datagrams):
+        return [self.write(bio, d, state)[0] for d in datagrams]
+
+    def assertRecords(self, datagrams, seq=0):
+        """Each datagram is one record of the feed, with one fragment: [(msg_seq, msg_len, offset, bytes)]"""
+        out = []
+        for i, d in enumerate(datagrams):
+            self.assertEqual(d[:5], b"\x16\xfe\xfd\x00\x00", "type, version, epoch")
+            self.assertEqual(int.from_bytes(d[5:11], "big"), seq + i, "record sequence number")
+            n = int.from_bytes(d[11:13], "big")
+            self.assertEqual(len(d), 13 + n)
+            self.assertLessEqual(n, 512)
+            h = d[13:]
+            self.assertEqual(h[0], 1)
+            self.assertEqual(int.from_bytes(h[9:12], "big"), n - 12, "one fragment")
+            out.append((int.from_bytes(h[4:6], "big"), int.from_bytes(h[1:4], "big"), int.from_bytes(h[6:9], "big"), h[12:]))
+        return out
+
+    @staticmethod
+    def joined(fragments, msg_seq):
+        data = bytearray()
+        for seq, _, off, b in fragments:
+            if seq == msg_seq:
+                data[off:off + len(b)] = b
+        return bytes(data)
+
+    def test_records_of_the_feed(self):
+        bio, state = self.bio(), self.state()
+        body = hello_body(1510)
+        first, rest = fragment(1, body[:1200], 1510, 0), fragment(1, body[1200:], 1510, 1200)
+        self.assertEqual(self.feed(bio, state, record(first, seq=7), record(rest, seq=1 << 40)), [1, 1])
+        frags = self.assertRecords(self.read(bio))
+        self.assertEqual(len(frags), 4)
+        self.assertEqual({(seq, n) for seq, n, _, _ in frags}, {(0, 1510)})
+        self.assertEqual(self.joined(frags, 0), body)
+        # the second ClientHello: whole, in two records of one datagram
+        body1 = hello_body(700)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body1[:300], 700, 0, 1)) + record(fragment(1, body1[300:], 700, 300, 1))), [1])
+        frags = self.assertRecords(self.read(bio), seq=4)
+        self.assertEqual([(s, n, off) for s, n, off, _ in frags], [(1, 700, 0), (1, 700, 500)], "written when whole")
+        self.assertEqual(self.joined(frags, 1), body1)
+
+    def test_dropped_datagrams_change_nothing(self):
+        bio, state = self.bio(), self.state()
+        body = hello_body(1000)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[:400], 1000, 0))), [1])
+        self.read(bio)
+        alert = record(b"\x02\x28", content_type=21)
+        for name, d in (("empty", b""), ("alert", alert), ("a ClientHello and an alert", record(fragment(1, body[400:], 1000, 400)) + alert),
+                        ("message sequence 0 of another length", record(fragment(1, body[400:], 1001, 400))),
+                        ("a fragment of the right length after one of another length",
+                         record(fragment(1, body[400:500], 1001, 400)) + record(fragment(1, body[500:], 1000, 500))),
+                        ("second message above 18432 bytes", record(fragment(1, bytes(10), 18433, 100, 1))),
+                        ("fragment beyond the message", record(fragment(1, body[400:], 1000, 401))),
+                        ("DTLS 1.3 header", b"\x2c\x00\x07\x00\x20" + bytes(32))):
+            with self.subTest(name):
+                self.assertEqual(self.feed(bio, state, d), [0])
+                self.assertEqual(self.read(bio), [])
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[400:], 1000, 400))), [1])
+        self.assertEqual(len(self.assertRecords(self.read(bio), seq=1)), 2, "the numbers go on after the drops")
+
+    def test_longest_message(self):
+        """The first ClientHello has at most 16384 bytes, the second one at most 18432: its cookie and a key share
+        of another group."""
+        bio, state = self.bio(), self.state()
+        self.assertEqual(self.feed(self.bio(), self.state(), record(fragment(1, hello_body(16385)[:4000], 16385, 0))), [0])
+        body = hello_body(16384)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[:4000], 16384, 0))), [1])
+        self.assertEqual(self.feed(bio, state, record(fragment(1, hello_body(18433)[:4000], 18433, 0, 1))), [0])
+        self.assertEqual(self.feed(bio, state, record(fragment(1, bytes(10), 18432, 100, 1))), [1])
+        second = hello_body(18432)
+        self.read(bio)
+        self.assertEqual(self.feed(bio, state, *[record(fragment(1, second[i:i + 8000], 18432, i, 1)) for i in range(0, 18432, 8000)]),
+                         [1, 1, 1])
+        self.assertEqual(len(self.read(bio)), 37, "the whole second ClientHello")
+
+    def test_queue(self):
+        """At most 66 records wait in the BIO; a datagram above that is dropped whole. An empty BIO starts again."""
+        bio, state = self.bio(), self.state()
+        body = hello_body(16384)
+        pieces = [record(fragment(1, body[i:i + FRAGMENT_MAX], 16384, i)) for i in range(0, 16384, FRAGMENT_MAX)]
+        results = self.feed(bio, state, *[pieces[i % len(pieces)] for i in range(QUEUE_MAX - 1)])
+        self.assertEqual([r > 0 for r in results], [True] * (QUEUE_MAX - 1))
+        self.assertEqual(self.feed(bio, state, pieces[1] + pieces[2]), [0], "two records above the limit")
+        self.assertEqual(self.feed(bio, state, pieces[1]), [1])
+        self.assertEqual(self.feed(bio, state, pieces[1]), [0])
+        buf = ctypes.create_string_buffer(600)
+        self.assertGreater(self.lib.BIO_read(bio, buf, 600), 0)
+        self.assertEqual(self.feed(bio, state, pieces[1]), [0], "records still wait")
+        self.assertEqual(len(self.read(bio)), QUEUE_MAX - 1)
+        self.assertEqual(self.feed(bio, state, pieces[1]), [1])
+
+    def test_renewal(self):
+        """Only a datagram with the first fragment of the first ClientHello again renews the time (result 2)."""
+        bio, state = self.bio(), self.state()
+        body = hello_body(1000)
+        seed = record(fragment(1, body[:300], 1000, 0))
+        self.assertEqual(self.feed(bio, state, seed), [1])
+        other = hello_body(1000, first=b"\xfe\xfd" + b"\x01" * 32)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[300:], 1000, 300)), record(fragment(1, other[:300], 1000, 0)),
+                                   record(fragment(1, body[:63], 1000, 0)), record(fragment(1, hello_body(700)[:300], 700, 0, 1))),
+                         [1, 1, 1, 1])
+        self.assertEqual(self.feed(bio, state, seed, record(fragment(1, body[:64], 1000, 0)), record(fragment(1, body, 1000, 0))), [2, 2, 2])
+
+    def test_collection_of_the_second_hello(self):
+        """Fragments of message sequence 1 go to OpenSSL only as a whole message that parses. The last length wins, later
+        bytes overwrite earlier ones, and after the message is written only its length is taken."""
+        bio, state = self.bio(), self.state()
+        self.assertEqual(self.feed(bio, state, client_hello()), [1])
+        self.read(bio)
+        body = hello_body(1200)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, bytes(50), 2000, 100, 1)), record(fragment(1, bytes(600), 1200, 600, 1)),
+                                   record(fragment(1, body[700:], 1200, 700, 1))), [1, 1, 1])
+        self.assertEqual(self.read(bio), [], "collected, not written")
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[:700], 1200, 0, 1))), [1])
+        frags = self.assertRecords(self.read(bio), seq=1)
+        self.assertEqual(self.joined(frags, 1), body, "later bytes overwrite earlier ones")
+        self.assertEqual(self.feed(bio, state, record(fragment(1, bytes(10), 1201, 100, 1)), record(fragment(1, body, 1200, 0, 1)),
+                                   record(fragment(1, body[5:9], 1200, 5, 1))), [0, 1, 1])
+        self.assertEqual(len(self.read(bio)), 4, "the same length after the message is written")
+
+    def test_whole_second_hello_sets_the_length(self):
+        bio, state = self.bio(), self.state()
+        self.feed(bio, state, client_hello())
+        body = hello_body(300)
+        self.assertEqual(self.feed(bio, state, record(fragment(1, bytes(10), 900, 100, 1)), record(fragment(1, body, 300, 0, 1)),
+                                   record(fragment(1, hello_body(301), 301, 0, 1))), [1, 1, 0])
+
+    def test_collection_that_does_not_parse(self):
+        bio, state = self.bio(), self.state()
+        self.feed(bio, state, client_hello())
+        self.read(bio)
+        body = hello_body(600)
+        broken = body[:48] + b"\x03" + body[49:]   # the vector of supported_versions: only a whole ClientHello has it
+        self.assertEqual(self.feed(bio, state, record(fragment(1, broken[:300], 600, 0, 1)), record(fragment(1, broken[300:], 600, 300, 1))), [1, 1])
+        self.assertEqual(self.read(bio), [], "complete, and no ClientHello: forgotten")
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[300:], 600, 300, 1))), [1])
+        self.assertEqual(self.read(bio), [], "the collection starts again")
+        self.assertEqual(self.feed(bio, state, record(fragment(1, body[:300], 600, 0, 1))), [1])
+        self.assertEqual(self.joined(self.assertRecords(self.read(bio), seq=1), 1), body)
+
+    def test_after_the_cookie(self):
+        """Until SSL_accept() returns 1: a ClientHello again is dropped; in other datagrams, the records of epoch 0 come
+        after those of the feed, up to a record that is not one of DTLS 1.2."""
+        bio, state = self.bio(), self.state()
+        self.feed(bio, state, client_hello(), record(fragment(1, hello_body(1200), 1200, 0, 1)))
+        self.assertEqual(len(self.read(bio)), 4)
+        self.assertEqual(self.write(bio, client_hello(), state, waiting=0)[0], 0)
+        self.assertEqual(self.write(bio, record(fragment(1, hello_body(1200), 1200, 0, 1), seq=9), state, waiting=0)[0], 0)
+        self.assertEqual(self.read(bio), [])
+        records = [record(b"\x01", 20, seq=1), record(b"\x02\x28", 21, seq=2), record(fragment(16, bytes(33), 33, 0, 2), seq=3),
+                   record(bytes(20), 23, seq=4), record(bytes(8), 26, seq=5), record(bytes(40), 22, epoch=1, seq=6),
+                   record(bytes(4), 21, seq=(1 << 48) - 2)]
+        unified = b"\x2c\x00\x07\x00\x20" + bytes(32)
+        data = b"".join(records) + unified + record(b"\x01", 20, seq=8)
+        r, out = self.write(bio, data, state, waiting=0)
+        self.assertEqual(r, 1)
+        moved = [x[:5] + (int.from_bytes(x[5:11], "big") + 4).to_bytes(6, "big") + x[11:] for x in records[:5]]
+        self.assertEqual(out, b"".join(moved + records[5:]) + unified + record(b"\x01", 20, seq=8))
+        self.assertEqual(self.read(bio), [out])
+
+    def test_without_state(self):
+        bio = self.bio()
+        self.assertEqual(self.write(bio, client_hello(), None, waiting=0), (1, client_hello()))
+        self.assertEqual(self.read(bio), [client_hello()])
+
+    def test_done(self):
+        p = ctypes.c_void_p(self.lib.dtls_pending_input_new())
+        self.assertTrue(p)
+        self.lib.dtls_pending_done(ctypes.byref(p))
+        self.assertIsNone(p.value)
+        self.lib.dtls_pending_done(ctypes.byref(p))
+        self.assertIsNone(p.value)
+
+    def test_first_datagram_waits_only_if_the_feed_takes_it(self):
+        """dtls_hello_classify() lets a first datagram wait only if the feed takes it with an empty state."""
+        body, short = hello_body(16385), hello_body(200)
+        small = [record(fragment(1, short[:40], 200, 0))] + [record(fragment(1, short[i:i + 1], 200, i)) for i in range(40, 40 + QUEUE_MAX)]
+        for name, data, pending in (
+                ("whole", client_hello(), True), ("first fragment", client_hello(cut=40), True),
+                ("66 records", b"".join(small[:QUEUE_MAX]), True), ("67 records", b"".join(small), False),
+                ("message above 16384 bytes", record(fragment(1, body[:100], 16385, 0)), False),
+                ("a second length in the datagram", client_hello(cut=40) + record(fragment(1, bytes(10), 1000, 50)), False),
+                ("a later message", client_hello() + record(fragment(11, bytes(8), 8, 0, 2)), False)):
+            with self.subTest(name):
+                hello, parsed = DtlsHello(), ctypes.c_int()
+                r = self.lib.dtls_hello_classify(data, len(data), HelloClassify.V12_13, COOKIE_VALID(lambda *a: 0),
+                                                 CAN_WAIT(lambda *a: 1), None, ctypes.byref(hello), ctypes.byref(parsed))
+                self.assertEqual(r == HelloClassify.PENDING, pending)
+                self.assertEqual(self.write(self.bio(), data, self.state())[0] > 0, pending)
