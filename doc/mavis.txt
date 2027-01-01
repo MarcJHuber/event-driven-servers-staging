@@ -2,7 +2,7 @@ MAVIS - Modular Attribute-Value Interchange System
 
 Marc Huber
 
-   $Id: e3919ba32ce6955f30c34063430af7b163106f62 $
+   $Id: 84c397b0b6d66c9f0912f7d770a1159899bcc3a8 $
      __________________________________________________________
 
    Table of Contents
@@ -1624,6 +1624,11 @@ id = ftpd {
      * if (condition)action [ else action ]
        Evaluates condition and executes one of the actions, if
        any.
+
+   Blocks in braces and the actions after if (...) and after else
+   can nest at most 4096 levels. Each of them is one level, thus
+   if (...) { ... } is two levels. A script with more levels is a
+   parse error.
 
    Syntax for condition:
 
