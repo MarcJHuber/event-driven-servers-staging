@@ -652,16 +652,12 @@ void mavis_stderr_start(struct io_context *, int fd, pid_t, const char *name, st
 // Logs the bytes that are in the pipes of the list now, then closes them: no event loop reads them later.
 void mavis_stderr_drain(struct mavis_stderr **list);
 
-// A pidfd of a back-end child (Linux), opened at once after fork(); -1 when the child ended, MAVIS_CHILD_NO_PIDFD
-// when no pidfd is available.
-enum { MAVIS_CHILD_NO_PIDFD = -2 };	// not a #define: mk_Mavis.pl would give it to the back-ends
-int mavis_child_pidfd(pid_t);
-// A child that the module no longer uses can still run (it closed stdout). The list keeps its pidfd (if > -1), or its
-// pid (MAVIS_CHILD_NO_PIDFD), and drops the children in it that ended, this one too.
+// A child that the module no longer uses can still run (it closed stdout). The list keeps its io_child handle (child
+// NULL: none), and releases the handles of the children in it that ended, this one too.
+struct io_child_struct;
 struct mavis_retired;
-void mavis_child_retire(pid_t, int pidfd, struct mavis_retired **list);
-// Sends SIGTERM to each child of the list that still runs, and closes the pidfds. Without a pidfd, the signal goes
-// to the pid if it is a child of the caller that runs: another child of the caller can have the pid now.
+void mavis_child_retire(struct io_child_struct *child, struct mavis_retired **list);
+// Sends SIGTERM to each child of the list that is not reaped, and releases the handles.
 void mavis_child_retired_end(struct mavis_retired **list);
 
 #if defined(MAVIS_name) && defined(DEBUG)

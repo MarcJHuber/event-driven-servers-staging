@@ -1,9 +1,9 @@
 """A process that the worker starts (a MAVIS back-end, a pipe log) has no blocked signal and ignores no signal of the
 worker.
 
-The worker blocks all signals but SIGSEGV and ignores SIGPIPE and SIGCHLD; after SIGHUP it also ignores SIGHUP and
-SIGTERM. exec keeps the mask and the ignored signals, so the worker sets them back in the child. Then the SIGTERM of the
-worker ends a back-end that does not read its stdin.
+The worker blocks all signals but SIGSEGV and ignores SIGPIPE; after SIGHUP it also ignores SIGHUP and SIGTERM. exec
+keeps the mask and the ignored signals, so the worker sets them back in the child. Then the SIGTERM of the worker ends a
+back-end that does not read its stdin.
 
 The programs are Python: a shell such as dash clears its signal mask when it starts. Python ignores SIGPIPE and SIGXFSZ itself.
 """
@@ -78,12 +78,14 @@ while os.read(0, 4096):
 """
 
 TERM = 1 << (signal.SIGTERM - 1)
-# the signals that the worker ignores and Python does not
+# signals that a back-end must not ignore and that Python does not ignore itself: SIGHUP and SIGTERM (the worker
+# ignores them after SIGHUP), and SIGCHLD
 WORKER_IGNORED = TERM | 1 << (signal.SIGHUP - 1) | 1 << (signal.SIGCHLD - 1)
 
 
 def running(pid):
-    """False when pid is gone or a zombie (Linux); os.kill() elsewhere, where the zombie of a back-end is reaped."""
+    """False when pid is gone or a zombie (Linux). Elsewhere os.kill() also counts a zombie as running: the worker
+    reaps it in its periodic callback (default 2 s), and the callers wait longer than that."""
     if LINUX:
         return alive(pid)
     try:

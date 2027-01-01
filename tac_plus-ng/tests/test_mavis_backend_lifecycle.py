@@ -4,7 +4,6 @@ Each back-end is a real Python program that the worker starts. It writes its pid
 """
 
 import ctypes
-import functools
 import os
 import re
 import shutil
@@ -12,17 +11,15 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 
 from tactest import LINUX, DaemonTestCase, Syslog, needs_syslog, prefix, run_in_namespace, syslog_outside, tacacs
-from tactest.daemon import STOP_TIMEOUT, alive, sanitizers, sigstop
+from tactest.daemon import STOP_TIMEOUT, alive, sigstop
 from test_mavis import BACKEND, CONNECTION_LOG, PERMIT
 from test_core_files import ptrace_scope
 from test_mavis_backend_fds import HAS_MT
 from test_mavis_wire import wait_read
-from test_radius_udp_queue import c_compiler
 
 # the start of each back-end: writes its pid to <argv[1]>/pid.<pid>; nth: the number of this child (1, 2, ...)
 START = r"""
@@ -562,24 +559,6 @@ def wait_gone(test, pids, what, timeout=10):
         time.sleep(0.02)
 
 
-@functools.lru_cache(maxsize=None)
-def headers_have_pidfd_open():
-    """SYS_pidfd_open in the headers of the C compiler: libmavis and tactest/pidfd_hook.c call pidfd_open() only then."""
-    cc = c_compiler()
-    if not cc:
-        return True
-    out = subprocess.run([cc, "-dM", "-E", "-include", "sys/syscall.h", "-x", "c", os.devnull], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True, text=True, timeout=60).stdout
-    return "SYS_pidfd_open" in out
-
-
-def has_pidfd():
-    """pidfd_open(2): Linux 5.3, and SYS_pidfd_open in the headers of the build."""
-    release = re.match(r"(\d+)\.(\d+)", os.uname().release)
-    return LINUX and bool(release) and tuple(map(int, release.groups())) >= (5, 3) and headers_have_pidfd_open()
-
-
-@unittest.skipUnless(has_pidfd(), "the module ends a child that it no longer uses through a Linux pidfd here")
 class ChildThatClosedStdout(Lifecycle):
     """A child closes stdout and runs on without a read of stdin. The module no longer uses it, but it ends the child
     when the worker ends."""
@@ -606,195 +585,6 @@ class ChildThatClosedStdout(Lifecycle):
         self.check("external-mt", "mt", "")
 
 
-PIDFD_HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest", "pidfd_hook.c")
-
-
-class WithoutPidfd:
-    """tactest/pidfd_hook.c (LD_PRELOAD): pidfd_open(2) fails with ENOSYS, as on a system without pidfds, or with the
-    errno in PIDFD_ERRNO."""
-
-    PIDFD_ERRNO = "ENOSYS"
-
-    def setUp(self):
-        # before NoSignalToAnEndedChild enters its namespace: a skip there fails the test outside it
-        if not c_compiler():
-            self.skipTest("no C compiler for the LD_PRELOAD hook")
-        super().setUp()
-
-    def start_daemon(self, *args, **kw):
-        work = tempfile.mkdtemp(prefix="tactest-pidfd-hook-")
-        self.addCleanup(shutil.rmtree, work, True)
-        lib = os.path.join(work, "pidfd_hook.so")
-        subprocess.run([c_compiler(), "-shared", "-fPIC", "-o", lib, PIDFD_HOOK, "-ldl"], check=True, timeout=120,
-                       stdin=subprocess.DEVNULL, capture_output=True)
-        self.pidfd_log = os.path.join(work, "failed")
-        env = {"LD_PRELOAD": lib, "FAIL_PIDFD_ERRNO": self.PIDFD_ERRNO, "FAIL_PIDFD_LOG": self.pidfd_log,
-               # a gcc build: the hook comes before libasan
-               "ASAN_OPTIONS": ":".join(filter(None, (os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))}
-        saved = {k: os.environ.get(k) for k in env}
-        os.environ.update(env)
-        try:
-            return super().start_daemon(*args, **kw)
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k)
-                else:
-                    os.environ[k] = v
-
-    def assert_no_pidfd(self):
-        if headers_have_pidfd_open():
-            self.assertTrue(os.path.exists(self.pidfd_log), "the module opened a pidfd")
-
-
-@unittest.skipUnless(LINUX, "LD_PRELOAD of a Linux build")
-class ChildThatClosedStdoutWithoutPidfd(WithoutPidfd, Lifecycle):
-    """As ChildThatClosedStdout without a pidfd: the module sends SIGTERM to the pid of the child."""
-
-    def check(self, module, mode, options):
-        ChildThatClosedStdout.check(self, module, mode, options)
-        self.assert_no_pidfd()
-
-    def test_external(self):
-        self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
-
-    def test_external_emfile(self):
-        """No free descriptor for the pidfd: the child can still run."""
-        self.PIDFD_ERRNO = "EMFILE"
-        self.check("external", "plain", "childs min = 0\n\t\tchilds max = 1")
-
-    @unittest.skipUnless(HAS_MT, "configure builds external-mt only if it finds pthread")
-    def test_external_mt(self):
-        self.check("external-mt", "mt", "")
-
-
-LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")
-NO_PIDFD = -2   # MAVIS_CHILD_NO_PIDFD of mavis.h
-
-
-class Retired(ctypes.Structure):
-    """struct mavis_retired of libmavis.c"""
-
-
-Retired._fields_ = [("next", ctypes.POINTER(Retired)), ("pid", ctypes.c_int), ("pidfd", ctypes.c_int)]
-
-
-@unittest.skipUnless(has_pidfd(), "pidfd_open(2) is a Linux 5.3 call, and needs SYS_pidfd_open in the headers")
-@unittest.skipUnless(os.path.exists(LIBMAVIS), "no installed libmavis.so")
-@unittest.skipIf(os.path.exists(LIBMAVIS) and sanitizers("lib/libmavis.so"),
-                 "a sanitizer build of libmavis.so needs the sanitizer runtime of the daemon; the daemon tests use it")
-class ChildPidfd(unittest.TestCase):
-    """mavis_child_pidfd() gives a pidfd only of a child of the caller that runs. The worker ignores SIGCHLD, so the
-    pid of a child that ended at once can belong to another process before the call. The list of retired children
-    keeps the pidfds of the children that run."""
-
-    def setUp(self):
-        self.lib = ctypes.CDLL(LIBMAVIS)
-        self.lib.mavis_child_retire.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-        self.lib.mavis_child_retired_end.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-
-    def child(self):
-        p = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(p.wait)
-        self.addCleanup(p.kill)
-        return p
-
-    def test_only_a_child(self):
-        fd = self.lib.mavis_child_pidfd(self.child().pid)
-        self.assertGreater(fd, -1)
-        os.close(fd)
-        # a process that runs, but is not a child
-        self.assertEqual(self.lib.mavis_child_pidfd(os.getpid()), -1)
-
-    def test_retired_child_ends(self):
-        """The list closes the pidfd of a child that ended when the next child retires."""
-        retired = ctypes.c_void_p()
-        p = self.child()
-        fd = self.lib.mavis_child_pidfd(p.pid)
-        self.lib.mavis_child_retire(p.pid, fd, ctypes.byref(retired))
-        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
-        p.kill()
-        p.wait()
-        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
-        self.assertIsNone(retired.value)
-        with self.assertRaises(OSError):
-            os.fstat(fd)
-
-    def test_ended_child(self):
-        """A child that ended before it retires keeps no pidfd open."""
-        retired = ctypes.c_void_p()
-        p = self.child()
-        fd = self.lib.mavis_child_pidfd(p.pid)
-        p.kill()
-        p.wait()
-        self.lib.mavis_child_retire(p.pid, fd, ctypes.byref(retired))
-        self.assertIsNone(retired.value)
-        with self.assertRaises(OSError):
-            os.fstat(fd)
-
-    def test_end_of_the_list(self):
-        """mavis_child_retired_end() sends SIGTERM to a retired child that runs."""
-        retired = ctypes.c_void_p()
-        p = self.child()
-        self.lib.mavis_child_retire(p.pid, self.lib.mavis_child_pidfd(p.pid), ctypes.byref(retired))
-        self.lib.mavis_child_retired_end(ctypes.byref(retired))
-        self.assertIsNone(retired.value)
-        self.assertEqual(p.wait(10), -signal.SIGTERM)
-
-    def test_without_pidfd(self):
-        """Without a pidfd, the list keeps the pid: it drops the child when the pid is free, else it sends SIGTERM to
-        the pid at the end."""
-        retired = ctypes.c_void_p()
-        ended = self.child()
-        self.lib.mavis_child_retire(ended.pid, NO_PIDFD, ctypes.byref(retired))
-        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
-        ended.kill()
-        ended.wait()
-        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
-        self.assertIsNone(retired.value, "the list kept the pid of a child that ended")
-        runs = self.child()
-        self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ctypes.byref(retired))
-        self.lib.mavis_child_retire(0, -1, ctypes.byref(retired))
-        self.assertIsNotNone(retired.value, "the list did not keep the child that runs")
-        self.lib.mavis_child_retired_end(ctypes.byref(retired))
-        self.assertIsNone(retired.value)
-        self.assertEqual(runs.wait(10), -signal.SIGTERM)
-
-    def test_pid_once(self):
-        """A pid goes into the list once: a new child can have the pid of a retired child."""
-        retired = ctypes.POINTER(Retired)()
-        runs = self.child()
-        for _ in range(3):
-            self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ctypes.cast(ctypes.byref(retired),
-                                                                        ctypes.POINTER(ctypes.c_void_p)))
-        self.assertEqual(retired.contents.pid, runs.pid)
-        self.assertFalse(retired.contents.next, "the list has the pid twice")
-        # the same pid with a pidfd: the entry without a pidfd goes
-        self.lib.mavis_child_retire(runs.pid, self.lib.mavis_child_pidfd(runs.pid),
-                                    ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
-        self.assertGreater(retired.contents.pidfd, -1)
-        self.assertFalse(retired.contents.next, "the list has the pid twice")
-        self.lib.mavis_child_retired_end(ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p)))
-
-    def test_late_retire(self):
-        """A child that ended and retires after a child that runs got its pid leaves the entry of that child."""
-        retired = ctypes.POINTER(Retired)()
-        ref = ctypes.cast(ctypes.byref(retired), ctypes.POINTER(ctypes.c_void_p))
-        runs, ended = self.child(), self.child()
-        fd = self.lib.mavis_child_pidfd(ended.pid)
-        ended.kill()
-        ended.wait()
-        self.lib.mavis_child_retire(runs.pid, NO_PIDFD, ref)
-        # the ended child, with a pidfd and without one, as if runs had its pid now
-        self.lib.mavis_child_retire(runs.pid, fd, ref)
-        self.lib.mavis_child_retire(runs.pid, -1, ref)
-        self.assertTrue(retired, "the list dropped the child that runs")
-        self.assertEqual((retired.contents.pid, retired.contents.pidfd), (runs.pid, NO_PIDFD))
-        self.assertFalse(retired.contents.next)
-        self.lib.mavis_child_retired_end(ref)
-        self.assertEqual(runs.wait(10), -signal.SIGTERM)
-
-
 def io_child_list(pid):
     """The pids in the child list of misc/io_child.c in process pid, read from its memory (Linux)."""
     lib = os.path.realpath(os.path.join(prefix(), "lib", "libmavis.so"))
@@ -814,21 +604,27 @@ def io_child_list(pid):
             mem.seek(addr)
             return struct.unpack(f, mem.read(size))[0]
         entry = word(base + int(match.group(1), 16))
+        # struct io_child_struct: pid, ended (int each), next
+        nxt = (2 * 4 + ptr - 1) // ptr * ptr
         while entry:
-            # struct io_child_struct: pid, fun, ctx, next
             pids.append(word(entry, 4, "i"))
-            entry = word(entry + 3 * ptr)
+            entry = word(entry + nxt)
             if len(pids) > 1000:
                 raise AssertionError("no end of the list")
     return pids
+
+
+def ppid(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        return int(f.read().rsplit(")", 1)[1].split()[1])
 
 
 # Yama ptrace_scope 2 and 3 refuse the open of /proc/<pid>/mem
 @unittest.skipUnless(LINUX and shutil.which("readelf") and ptrace_scope() < 2, "the test reads the memory of the "
                      "worker through /proc, and the address of the list with readelf")
 class ChildList(Lifecycle):
-    """The worker ignores SIGCHLD, so io_child_reap() never removes an entry: the module removes the entry of a child
-    that ended."""
+    """An entry of the io_child list names a child that is not reaped: the entry of a child that ended goes at its
+    reap, and the worker reaps each ended child."""
 
     def check(self, module, mode):
         d = self.start(module, ENDS_AFTER_ANSWER, mode)
@@ -840,11 +636,19 @@ class ChildList(Lifecycle):
         for pid in ended:
             d.baseline.forget(pid)
         (worker,) = d.workers()
-        sigstop(worker)
-        try:
-            listed = io_child_list(worker)
-        finally:
-            os.kill(worker, signal.SIGCONT)
+        # a zombie child has an entry until the next reap (the next fork, or periodics() each 2 s)
+        deadline = time.monotonic() + 10
+        while True:
+            sigstop(worker)
+            try:
+                listed = io_child_list(worker)
+                unreaped = [p for p in listed if os.path.exists("/proc/%d" % p) and ppid(p) == worker]
+            finally:
+                os.kill(worker, signal.SIGCONT)
+            self.assertEqual(listed, unreaped, "an entry names no unreaped child of the worker")
+            if sorted(set(listed) & set(ended)) == [] or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
         self.assertEqual(sorted(set(listed) & set(ended)), [])
         self.assertEqual(len(listed), 1, listed)
 
@@ -941,16 +745,6 @@ class NoSignalToAnEndedChild(Lifecycle):
             self.assertLess(time.monotonic(), deadline, "the child did not end")
             time.sleep(0.02)
         self.stop(d, self.reuse(last))
-
-
-@unittest.skipUnless(LINUX, "ns_last_pid is a Linux file; LD_PRELOAD of a Linux build")
-class NoSignalToAnEndedChildWithoutPidfd(WithoutPidfd, NoSignalToAnEndedChild):
-    """As NoSignalToAnEndedChild without a pidfd: the module sends SIGTERM to a pid only while it is a child of the
-    worker that runs."""
-
-    def stop(self, d, p):
-        super().stop(d, p)
-        self.assert_no_pidfd()
 
 
 if __name__ == "__main__":

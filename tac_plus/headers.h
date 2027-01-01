@@ -674,7 +674,6 @@ struct context_logfile {
     int fd;
     io_context_t *io;
     struct buffer *buf;
-    pid_t pid;
     int dying;
     int logwrite_retry_scheduled;
     suseconds_t logwrite_retry_usec;

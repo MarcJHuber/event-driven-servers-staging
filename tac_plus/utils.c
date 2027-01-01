@@ -107,7 +107,7 @@ static void logwrite_backoff_reset(struct context_logfile *ctx)
     ctx->logwrite_retry_usec = LOGWRITE_RETRY_INITIAL_USEC;
 }
 
-static void logdied(pid_t pid __attribute__((unused)), struct context_logfile *ctx, int status __attribute__((unused)))
+static void logdied(struct context_logfile *ctx)
 {
     if (ctx) {
 	if (ctx->logwrite_retry_scheduled) {
@@ -141,8 +141,7 @@ static void logdied(pid_t pid __attribute__((unused)), struct context_logfile *c
 
 static void logdied_handler(struct context_logfile *ctx, int cur __attribute__((unused)))
 {
-    io_child_ign(ctx->pid);
-    logdied(ctx->pid, ctx, 0);
+    logdied(ctx);
 }
 
 static void logwrite_retry(struct context_logfile *ctx, int cur __attribute__((unused)))
@@ -211,8 +210,6 @@ static void logwrite(struct context_logfile *ctx, int cur)
 		    if (!ctx->lf->flag_pipe)
 			tac_unlockfd(cur);
 		    io_clr_o(common_data.io, cur);
-		    if (ctx->lf->flag_pipe)
-			io_child_ign(ctx->pid);
 		    io_close(common_data.io, cur);
 		    if (ctx->logwrite_retry_scheduled)
 			io_sched_del(common_data.io, ctx, (void *) logwrite_retry);
@@ -337,7 +334,7 @@ static void log_start_one(struct logfile *lf, struct context_logfile *deadctx)
 		report(NULL, LOG_DEBUG, ~0, "pipe (%s:%d): %s", __FILE__, __LINE__, strerror(errno));
 		return;
 	    }
-	    switch ((pid = io_child_fork((void (*)(pid_t, void *, int)) logdied, deadctx))) {
+	    switch ((pid = io_child_fork(NULL))) {
 	    case 0:
 		io_destroy(common_data.io, NULL);
 		close(fds[1]);
@@ -365,14 +362,7 @@ static void log_start_one(struct logfile *lf, struct context_logfile *deadctx)
 		flags = fcntl(fds[1], F_GETFD, 0) | FD_CLOEXEC;
 		fcntl(fds[1], F_SETFD, flags);
 		cur = fds[1];
-		if (deadctx)
-		    lf->ctx = deadctx;
-		else {
-		    lf->ctx = new_context_logfile(path);
-		    io_child_set(pid, (void (*)(pid_t, void *, int))
-				 logdied, (void *) lf->ctx);
-		}
-		lf->ctx->pid = pid;
+		lf->ctx = deadctx ? deadctx : new_context_logfile(path);
 	    }
 	} else if (lf->flag_syslog) {
 	    lf->ctx = new_context_logfile(NULL);

@@ -14,7 +14,6 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
-#include <sysexits.h>
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -28,15 +27,42 @@
 
 struct io_child_struct {
     pid_t pid;
-    void (*fun)(pid_t pid, void *ctx, int status);
-    void *ctx;
+    int ended;			// reaped: no signal goes to pid
     struct io_child_struct *next;
 };
 
+// the children with a handle that are not reaped: a pid in this list is the pid of its child only
 static struct io_child_struct *list = NULL;
 
-pid_t io_child_fork(void (*fun)(pid_t, void *, int), void *ctx)
+static void unlink_child(struct io_child_struct *c)
 {
+    for (struct io_child_struct **l = &list; *l; l = &(*l)->next)
+	if (*l == c) {
+	    *l = c->next;
+	    break;
+	}
+}
+
+static void reaped(struct io_child_struct *c)
+{
+    unlink_child(c);
+    c->ended = 1;
+}
+
+pid_t io_child_fork(struct io_child_struct **held)
+{
+    io_child_reap();
+    struct io_child_struct *c = NULL;
+    if (held && !(c = calloc(1, sizeof(struct io_child_struct))))
+	return -1;
+    // an ignored SIGCHLD reaps a child at its end, and its pid can go to another process before the owner signals it
+    struct sigaction chld;
+    if (!sigaction(SIGCHLD, NULL, &chld) && (chld.sa_handler == SIG_IGN || (chld.sa_flags & SA_NOCLDWAIT))) {
+	if (chld.sa_handler == SIG_IGN)
+	    chld.sa_handler = SIG_DFL;
+	chld.sa_flags &= ~SA_NOCLDWAIT;
+	sigaction(SIGCHLD, &chld, NULL);
+    }
     pid_t pid = fork();
     switch (pid) {
     case 0:
@@ -51,23 +77,22 @@ pid_t io_child_fork(void (*fun)(pid_t, void *, int), void *ctx)
 	    }
 	    sigprocmask(SIG_SETMASK, &sa.sa_mask, NULL);
 	}
+	free(c);
 	while (list) {
 	    struct io_child_struct *t = list;
 	    list = list->next;
 	    free(t);
 	}
+	break;
     case -1:
+	free(c);
 	break;
     default:
-	{
-	    struct io_child_struct *t = calloc(1, sizeof(struct io_child_struct));
-	    if (!t)
-		exit(EX_OSERR);
-	    t->pid = pid;
-	    t->fun = fun;
-	    t->ctx = ctx;
-	    t->next = list;
-	    list = t;
+	if (c) {
+	    c->pid = pid;
+	    c->next = list;
+	    list = c;
+	    *held = c;
 	}
     }
     return pid;
@@ -78,47 +103,42 @@ void io_child_reap(void)
     pid_t pid;
     int status;
 
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-	struct io_child_struct **l = &list;
-	struct io_child_struct *t;
-
-	while (*l && (*l)->pid != pid)
-	    l = &(*l)->next;
-	if (*l) {
-	    t = *l;
-	    if (t->fun)
-		t->fun(t->pid, t->ctx, status);
-	    *l = t->next;
-	    free(t);
-	}
-    }
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+	for (struct io_child_struct *c = list; c; c = c->next)
+	    if (c->pid == pid) {
+		reaped(c);
+		break;
+	    }
 }
 
-void io_child_ign(pid_t pid)
+int io_child_ended(struct io_child_struct *c)
 {
-    if (pid) {
-	struct io_child_struct **l = &list;
-	struct io_child_struct *t;
-
-	while (*l && (*l)->pid != pid)
-	    l = &(*l)->next;
-	if (*l) {
-	    t = *l;
-	    *l = (*l)->next;
-	    free(t);
-	}
+    if (!c->ended) {
+	int status;
+	pid_t pid = waitpid(c->pid, &status, WNOHANG);
+	// ECHILD: other code reaped it; the pid can be free, so it gets no signal
+	if (pid == c->pid || (pid < 0 && errno == ECHILD))
+	    reaped(c);
     }
+    return c->ended;
 }
 
-void io_child_set(pid_t pid, void (*fun)(pid_t, void *, int), void *ctx)
+int io_child_kill(struct io_child_struct *c, int sig)
 {
-    struct io_child_struct *l = list;
+    if (c->ended) {
+	errno = ESRCH;
+	return -1;
+    }
+    return kill(c->pid, sig);
+}
 
-    while (l && l->pid != pid)
-	l = l->next;
-    if (l) {
-	l->fun = fun;
-	l->ctx = ctx;
+void io_child_release(struct io_child_struct *c)
+{
+    if (c) {
+	// a child that is not reaped yet: io_child_reap() reaps it without an entry
+	if (!c->ended)
+	    unlink_child(c);
+	free(c);
     }
 }
 

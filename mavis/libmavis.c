@@ -23,12 +23,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <signal.h>
-#include <poll.h>
-#include <sys/wait.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #include "misc/io.h"
+#include "misc/io_child.h"
 #include "misc/io_sched.h"
 #include "misc/memops.h"
 #include "misc/mymd5.h"
@@ -1361,67 +1357,27 @@ void mavis_stderr_drain(struct mavis_stderr **list)
     }
 }
 
-// 1 if pid is a child of the caller that runs: an ended child (SIGCHLD is ignored) or another process gives ECHILD
-static int child_runs(pid_t pid)
-{
-    siginfo_t info = { 0 };
-    return !waitid(P_PID, (id_t) pid, &info, WEXITED | WNOHANG | WNOWAIT) && !info.si_pid;
-}
-
-int mavis_child_pidfd(pid_t pid)
-{
-    int fd = -1;
-#ifdef SYS_pidfd_open
-    // close-on-exec is the default of pidfd_open(2)
-    fd = (int) syscall(SYS_pidfd_open, pid, 0);
-#endif
-    // the worker ignores SIGCHLD, so pid can belong to another process already
-    if (!child_runs(pid)) {
-	if (fd > -1)
-	    close(fd);
-	return -1;
-    }
-    return fd > -1 ? fd : MAVIS_CHILD_NO_PIDFD;
-}
-
 struct mavis_retired {
     struct mavis_retired *next;
-    pid_t pid;
-    int pidfd;
+    struct io_child_struct *child;
 };
 
-void mavis_child_retire(pid_t pid, int pidfd, struct mavis_retired **list)
+void mavis_child_retire(struct io_child_struct *child, struct mavis_retired **list)
 {
-    struct pollfd child = {.fd = pidfd,.events = POLLIN };
-    // when this child runs, pid is its pid: an entry without a pidfd with that pid (a child that ended) names it now
-    int runs = pidfd == MAVIS_CHILD_NO_PIDFD || (pidfd > -1 && poll(&child, 1, 0) < 1);
-    for (struct mavis_retired ** r = list; *r;)
-	if (runs && (*r)->pidfd < 0 && (*r)->pid == pid) {
-	    struct mavis_retired *t = *r;
-	    *r = t->next;
-	    free(t);
-	} else
-	    r = &(*r)->next;
-    if (pidfd > -1 || pidfd == MAVIS_CHILD_NO_PIDFD) {
+    if (child) {
 	struct mavis_retired *r = Xcalloc(1, sizeof(struct mavis_retired));
-	r->pid = pid;
-	r->pidfd = pidfd;
+	r->child = child;
 	r->next = *list;
 	*list = r;
     }
-    // a pidfd is readable when its child ended
-    for (struct mavis_retired ** r = list; *r;) {
-	struct pollfd p = {.fd = (*r)->pidfd,.events = POLLIN };
-	if ((*r)->pidfd > -1 ? poll(&p, 1, 0) < 1 : child_runs((*r)->pid))
-	    r = &(*r)->next;
-	else {
+    for (struct mavis_retired ** r = list; *r;)
+	if (io_child_ended((*r)->child)) {
 	    struct mavis_retired *t = *r;
 	    *r = t->next;
-	    if (t->pidfd > -1)
-		close(t->pidfd);
+	    io_child_release(t->child);
 	    free(t);
-	}
-    }
+	} else
+	    r = &(*r)->next;
 }
 
 void mavis_child_retired_end(struct mavis_retired **list)
@@ -1429,16 +1385,9 @@ void mavis_child_retired_end(struct mavis_retired **list)
     while (*list) {
 	struct mavis_retired *r = *list;
 	*list = r->next;
-	if (r->pidfd < 0) {
-	    if (child_runs(r->pid))
-		kill(r->pid, SIGTERM);
-	} else {
-#ifdef SYS_pidfd_send_signal
-	    // a child that ended gets no signal, also when another process has its pid now
-	    syscall(SYS_pidfd_send_signal, r->pidfd, SIGTERM, NULL, 0);
-#endif
-	    close(r->pidfd);
-	}
+	// a reaped child gets no signal, also when another process has its pid now
+	io_child_kill(r->child, SIGTERM);
+	io_child_release(r->child);
 	free(r);
     }
 }

@@ -83,7 +83,7 @@ struct context {
     struct iobuf *b_out_last;
     int fd_in;
     int fd_out;
-    int pidfd;
+    struct io_child_struct *child;
     int result;
     unsigned long long counter;
 };
@@ -269,15 +269,14 @@ static void mavis_drop_in(mavis_ctx *mcx)
     Xfree(&mcx->argv);
 
     if (mcx->ctx) {
-	// child_died() closed both pipes: the pid can belong to another process now, the retired list ends the child
 	if (mcx->ctx->fd_in > -1) {
 	    io_close(mcx->io, mcx->ctx->fd_in);
 	    io_close(mcx->io, mcx->ctx->fd_out);
-	    kill(mcx->ctx->pid, SIGTERM);
-	    io_child_ign(mcx->ctx->pid);
 	}
-	if (mcx->ctx->pidfd > -1)
-	    close(mcx->ctx->pidfd);
+	// child NULL: child_died() gave the child to the retired list
+	if (mcx->ctx->child)
+	    io_child_kill(mcx->ctx->child, SIGTERM);
+	io_child_release(mcx->ctx->child);
 
 	free_iobufs(mcx->ctx);
 	free(mcx->ctx);
@@ -329,11 +328,9 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	ctx->counter = 0;
 
-	// the worker ignores SIGCHLD: io_child_reap() never removes the entry
-	io_child_ign(ctx->pid);
 	// the child can still run after the end of stdout: mavis_drop_in() ends it
-	mavis_child_retire(ctx->pid, ctx->pidfd, &ctx->mcx->retired);
-	ctx->pidfd = -1;
+	mavis_child_retire(ctx->child, &ctx->mcx->retired);
+	ctx->child = NULL;
 
 	if (ctx->fd_in > -1) {
 	    io_close(ctx->mcx->io, ctx->fd_in);
@@ -501,7 +498,7 @@ static void read_from_child(struct context *ctx, int cur)
 
   read_error:
     logmsg("%s: %lu: read error. Terminating ctx.", ctx->mcx->argv[0], (u_long) ctx->pid);
-    kill(ctx->pid, SIGTERM);
+    io_child_kill(ctx->child, SIGTERM);
     child_died(ctx, ctx->fd_in);
     DebugOut(DEBUG_MAVIS);
 }
@@ -537,6 +534,7 @@ static int fork_ctx(mavis_ctx *mcx)
 {
     int fi[2], fo[2], fe[2];
     pid_t ctxpid;
+    struct io_child_struct *child = NULL;
 
     if (mcx->reaphist[mcx->reapcur] >= io_now.tv_sec) {
 	logmsg("%s: %s respawning too fast; throttling for %ld seconds.", MAVIS_name, mcx->path, (u_long) (mcx->reaphist[mcx->reapcur] - io_now.tv_sec));
@@ -571,7 +569,7 @@ static int fork_ctx(mavis_ctx *mcx)
 
     // before fork(): the child does not allocate the environment
     char **env = backend_env(mcx->env, common_data.coredumpdir);
-    switch ((ctxpid = io_child_fork(NULL, NULL))) {
+    switch ((ctxpid = io_child_fork(&child))) {
     case 0:
 	close(fi[1]);
 	close(fo[0]);
@@ -598,7 +596,6 @@ static int fork_ctx(mavis_ctx *mcx)
 	return -1;
     }
     free(env);
-    signal(SIGCHLD, SIG_IGN);
 
     close(fi[0]);
     close(fo[1]);
@@ -625,7 +622,7 @@ static int fork_ctx(mavis_ctx *mcx)
 	mcx->ctx = Xcalloc(1, sizeof(struct context));
     mcx->ctx->mcx = mcx;
     mcx->ctx->pid = ctxpid;
-    mcx->ctx->pidfd = mavis_child_pidfd(ctxpid);
+    mcx->ctx->child = child;
     mcx->ctx->fd_out = fi[1];
     mcx->ctx->fd_in = fo[0];
 

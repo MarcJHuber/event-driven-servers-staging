@@ -88,7 +88,7 @@ struct context {
     size_t b_out_off;
     int fd_in;
     int fd_out;
-    int pidfd;
+    struct io_child_struct *child;
     u_int in_use:1;
     u_int canceled:1;
     u_int once:1;		// a new child does not get the request again
@@ -169,8 +169,7 @@ static void free_context(struct context *ctx)
 	io_close(ctx->mcx->io, ctx->fd_in);
     if (ctx->fd_out > -1)
 	io_close(ctx->mcx->io, ctx->fd_out);
-    if (ctx->pidfd > -1)
-	close(ctx->pidfd);
+    io_child_release(ctx->child);
     free_context_memory(ctx);
 }
 
@@ -340,8 +339,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
     for (int i = 0; i < mcx->child_max; i++)
 	if (mcx->cx[i]) {
 	    io_sched_drop(mcx->io, mcx->cx[i]);
-	    kill(mcx->cx[i]->pid, SIGTERM);
-	    io_child_ign(mcx->cx[i]->pid);
+	    io_child_kill(mcx->cx[i]->child, SIGTERM);
 	    av_free(mcx->cx[i]->ac);
 	    free_context(mcx->cx[i]);
 	}
@@ -445,11 +443,9 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
     } else
 	logmsg("%s: %lu: terminated after processing %llu requests", mcx->argv[0], (u_long) ctx->pid, ctx->counter);
 
-    // the worker ignores SIGCHLD: io_child_reap() never removes the entry
-    io_child_ign(ctx->pid);
     // the child can still run after the end of stdout: mavis_drop_in() ends it
-    mavis_child_retire(ctx->pid, ctx->pidfd, &mcx->retired);
-    ctx->pidfd = -1;
+    mavis_child_retire(ctx->child, &mcx->retired);
+    ctx->child = NULL;
 
     mcx->cx[i] = NULL;
     mcx->child_cur--;
@@ -501,7 +497,7 @@ static void child_timeout(struct context *ctx, int cur __attribute__((unused)))
     logmsg("%s: %lu: no answer in %d seconds. Terminating.", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->mcx->timeout);
     ctx->timedout = 1;
     // SIGKILL: a back-end that ignores SIGTERM would stay next to its replacement
-    kill(ctx->pid, SIGKILL);
+    io_child_kill(ctx->child, SIGKILL);
     child_died(ctx, -1);
 }
 
@@ -618,7 +614,7 @@ static void read_from_child(struct context *ctx, int cur)
 			else
 			    logmsg("%s: %lu: missing serial. Terminating.", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_free(ans);
-			kill(ctx->pid, SIGTERM);
+			io_child_kill(ctx->child, SIGTERM);
 			child_died(ctx, ctx->fd_in);
 			DebugOut(DEBUG_MAVIS);
 			return;
@@ -704,6 +700,7 @@ static int fork_child(mavis_ctx *mcx, int i)
 {
     int fi[2], fo[2], fe[2];
     pid_t childpid;
+    struct io_child_struct *child = NULL;
 
     if (mcx->reaphist[mcx->reapcur] >= io_now.tv_sec) {
 	logmsg("%s: %s respawning too fast; throttling for %ld seconds.", MAVIS_name, mcx->path, (u_long) (mcx->reaphist[mcx->reapcur] - io_now.tv_sec));
@@ -738,7 +735,7 @@ static int fork_child(mavis_ctx *mcx, int i)
 
     // before fork(): the child does not allocate the environment
     char **env = backend_env(mcx->env, common_data.coredumpdir);
-    switch ((childpid = io_child_fork(NULL, NULL))) {
+    switch ((childpid = io_child_fork(&child))) {
     case 0:
 	close(fi[1]);
 	close(fo[0]);
@@ -778,7 +775,6 @@ static int fork_child(mavis_ctx *mcx, int i)
 	return -1;
     }
     free(env);
-    signal(SIGCHLD, SIG_IGN);
 
     close(fi[0]);
     close(fo[1]);
@@ -805,7 +801,7 @@ static int fork_child(mavis_ctx *mcx, int i)
     mcx->cx[i]->mcx = mcx;
     mcx->cx[i]->index = i;
     mcx->cx[i]->pid = childpid;
-    mcx->cx[i]->pidfd = mavis_child_pidfd(childpid);
+    mcx->cx[i]->child = child;
     mcx->cx[i]->fd_out = fi[1];
     mcx->cx[i]->fd_in = fo[0];
 

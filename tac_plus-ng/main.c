@@ -708,7 +708,6 @@ static void setup_signals()
     sigdelset(&master_set, SIGSEGV);
     sigprocmask(SIG_SETMASK, &master_set, NULL);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
     signal(SIGHUP, catchhup);
     signal(SIGTERM, catchhup);
 }
