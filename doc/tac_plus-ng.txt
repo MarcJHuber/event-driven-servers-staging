@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: b28724bfb96ec449de2cb9ffc1a405c3699dd449 $
+   $Id: 680b19b72d8a87cd56e55bbdad1c1a9754bc2552 $
      __________________________________________________________
 
    Table of Contents
@@ -302,6 +302,14 @@ tac_plus-ng [ -P ] [ -d level ] [ -i child_id ] configuration-file [ id
        does not count its users and passes new connections to
        other child processes. It will continue to serve the
        existing connections and terminate when idle.
+
+   With the spawnd option single process = yes, one process does
+   the work of the master and of the child process. At SIGTERM or
+   SIGHUP, this process closes its listeners and accepts no new
+   connections. It continues to serve the existing connections and
+   terminates when idle. It does not read the configuration file
+   again. The process checks for signals at each cleanup interval
+   (default: 2 seconds).
 
    A RADIUS/UDP client without DTLS has no connection. A child
    process that gets no new connections from the master (after a
