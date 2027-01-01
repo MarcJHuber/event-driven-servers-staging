@@ -28,6 +28,8 @@ void buffer2file(struct context *ctx, int cur __attribute__((unused)))
     DebugIn(DEBUG_BUFFER);
 
     if (ctx->dbuf) {
+	// the only write of upload data: with the ids of the session, also from cleanup_data()
+	ids_session(ctx);
 	do {
 	    struct iovec v[10];
 	    int count = 10;

@@ -85,13 +85,11 @@ static int dot_component(const char *p, int allow_dotfiles)
 }
 #endif				/* WITH_PCRE2 */
 
-char *buildpath(struct context *ctx, char *path)
+/* the full path of a client path below the root, before the rewrite rules; NULL if it is not valid */
+static char *abspath(struct context *ctx, char *path)
 {
     static char tmp[PATH_MAX + 1];
     char *t = tmp, *c = tmp;
-#ifdef WITH_PCRE2
-    static char pcretmp[PATH_MAX + 1];
-#endif				/* WITH_PCRE2 */
 
     Debug((DEBUG_PATH, "+ %s(\"%s\")\n", __func__, path));
     Debug((DEBUG_PATH, "  cwd =\"%s\"\n", ctx->cwd));
@@ -123,24 +121,35 @@ char *buildpath(struct context *ctx, char *path)
 	Debug((DEBUG_PATH, "- %s = NULL\n", __func__));
 	return NULL;
     }
-#ifdef WITH_PCRE2
-    if (t && PCRE_exec(t, pcretmp, sizeof(pcretmp)))
-	t = (*pcretmp && !dot_component(pcretmp, ctx->allow_dotfiles)) ? pcretmp : NULL;
-#endif				/* WITH_PCRE2 */
-    Debug((DEBUG_PATH, "- %s = %s\n", __func__, t ? t : "NULL"));
+    Debug((DEBUG_PATH, "- %s = %s\n", __func__, t));
     return t;
 }
 
-/* is_incoming: returns TRUE if valid upload path, st describes its directory; changes no ids */
-
-int is_incoming(struct context *ctx, char *path, struct stat *st)
+/* the rewrite rules for a path from abspath(); NULL if the result is not valid */
+char *rewritepath(struct context *ctx __attribute__((unused)), char *t)
 {
-    struct stat root;
-    int res;
-    Debug((DEBUG_PATH, "  is_incoming %s\n", path));
+#ifdef WITH_PCRE2
+    static char pcretmp[PATH_MAX + 1];
+    if (t && PCRE_exec(t, pcretmp, sizeof(pcretmp)))
+	t = (*pcretmp && !dot_component(pcretmp, ctx->allow_dotfiles)) ? pcretmp : NULL;
+#endif				/* WITH_PCRE2 */
+    Debug((DEBUG_PATH, "  %s = %s\n", __func__, t ? t : "NULL"));
+    return t;
+}
 
-    if (!ctx->incoming || !strchr(path, '/'))
+char *buildpath(struct context *ctx, char *path)
+{
+    return rewritepath(ctx, abspath(ctx, path));
+}
+
+/* the upload regex matches path */
+static int incoming_match(struct context *ctx, char *path)
+{
+    int res;
+
+    if (!ctx->incoming || !path || !strchr(path, '/'))
 	return 0;
+    Debug((DEBUG_PATH, "  is_incoming %s\n", path));
     if ((res = regexec(ctx->incoming, path, 0, NULL, 0))) {
 	if (res != REG_NOMATCH) {
 	    char buf[160];
@@ -149,26 +158,41 @@ int is_incoming(struct context *ctx, char *path, struct stat *st)
 	}
 	return 0;
     }
-    // never the directory "/": its owner is not an upload directory owner
-    if (stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino))
-	return 0;
     Debug((DEBUG_PATH, "  regex passed"));
     return -1;
 }
 
-/* check_incoming: as is_incoming(), then acts as the owner of the upload directory */
+// never the directory "/": its owner is not an upload directory owner
+static int is_root_dir(struct stat *st)
+{
+    struct stat root;
+    return stat("/", &root) || (root.st_dev == st->st_dev && root.st_ino == st->st_ino);
+}
 
+/* is_incoming: the MLST and MLSD c and m facts; an absolute path gets its own lookup, a relative one (it resolves against
+ * the process directory, which a listing changes) uses st of the listed object; changes no ids */
+int is_incoming(struct context *ctx, char *path, struct stat *st)
+{
+    struct stat own;
+    if (!incoming_match(ctx, path))
+	return 0;
+    if (*path == '/') {
+	if (pickystat(ctx, &own, path) || !S_ISDIR(own.st_mode))
+	    return 0;
+	st = &own;
+    }
+    return !is_root_dir(st) && ids_incoming_ok(st);
+}
+
+/* check_incoming: as is_incoming(), logs a refused owner, sets the umask of the upload; changes no ids */
 int check_incoming(struct context *ctx, char *path, struct stat *st, u_int mask)
 {
-    if (!is_incoming(ctx, path, st))
+    if (!incoming_match(ctx, path) || is_root_dir(st))
 	return 0;
-    UNUSED_RESULT(seteuid(0));
-    setgroups(0, NULL);
-    UNUSED_RESULT(setegid(st->st_gid));
-    UNUSED_RESULT(seteuid(st->st_uid));
-    current_uid = st->st_uid;
-    current_gid = st->st_gid;
-    update_ids = -1;
+    if (!ids_incoming_ok(st)) {
+	logmsg("%s: upload directory %s refused: owned by uid %lu, gid %lu", ctx->user, path, (u_long) st->st_uid, (u_long) st->st_gid);
+	return 0;
+    }
     ctx->umask = mask ? mask : (u_int) (~(st->st_mode & 0777) | 022);
     Debug((DEBUG_PATH, "  umask set to %.4o\n", ctx->umask));
     return -1;

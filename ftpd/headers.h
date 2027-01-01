@@ -120,11 +120,6 @@ WHERE char *ssl_capath INITVAL(NULL);
 WHERE struct io_dns_ctx *idc INITVAL(NULL);
 #endif
 
-WHERE uid_t current_uid INITVAL(0);
-WHERE gid_t current_gid INITVAL(0);
-WHERE uid_t real_uid INITVAL(0);
-WHERE gid_t real_gid INITVAL(0);
-WHERE int update_ids INITVAL(0);
 WHERE char *logformat_transfer INITVAL(NULL);
 WHERE char *logformat_command INITVAL(NULL);
 WHERE char *logformat_event INITVAL(NULL);
@@ -242,14 +237,26 @@ struct buffer *buffer_reply(struct buffer *, char *, size_t);
 
 char *parsepath(struct context *, char *);
 char *buildpath(struct context *, char *);
+char *rewritepath(struct context *, char *);
 
 int is_incoming(struct context *, char *, struct stat *);
 int check_incoming(struct context *, char *, struct stat *, u_int);
+
+void ids_init(void);
+int ids_parse(struct context *, av_ctx *);
+int ids_login(struct context *);
+void ids_session(struct context *);
+int ids_group(struct context *, gid_t);
+void ids_worker(void);
+int ids_incoming_ok(const struct stat *);
+int ids_owner(struct context *, const struct stat *);
+void ids_clear(struct context *);
 
 char *lookup_uid(struct context *, uid_t);
 char *lookup_gid(struct context *, gid_t);
 
 void auth_mavis(struct context *, char *);
+void login_clear(struct context *);
 void readcmd(struct context *, int);
 void drop_input(struct context *);
 void cleanup(struct context *, int);
@@ -435,8 +442,12 @@ enum list_mode {
     List_nlst, List_list, List_mlsd, List_mlst
 };
 
-void list(struct context *, char *, enum list_mode);
-void list_stat(struct context *, char *);
+struct list_target;
+void list_target_clear(void);
+char *list_target_set(struct context *, enum list_mode, int, char *);
+struct list_target *list_target_take(void);
+void list(struct context *, struct list_target *, enum list_mode);
+void list_stat(struct context *, struct list_target *, char *);
 void list_mlst(struct context *, char *);
 void checksum_free(struct context *);
 
@@ -735,7 +746,6 @@ struct service_req {
     char *cmd;
     void (*handler)(struct context *, char *);
     u_int arg_needed:1;		/* command requires argument */
-    u_int changeuid:1;		/* command requires uid change */
     u_int buildpath:1;		/* command argument needs to be checked */
     int help;
     char *acl_default_name;
@@ -751,83 +761,83 @@ int get_request_index(struct service_req *, char *);
 
 #ifdef __MAIN__
 struct service_req requests[] = {
-    { "ABOR", h_abor, 0, 0, 0, IDX_ABOR, ACL_LOGIN, },
-    { "APPE", h_appe, 1, 1, 1, IDX_APPE, ACL_REAL, },
+    { "ABOR", h_abor, 0, 0, IDX_ABOR, ACL_LOGIN, },
+    { "APPE", h_appe, 1, 1, IDX_APPE, ACL_REAL, },
 #ifdef WITH_SSL
-    { "AUTH", h_auth, 1, 0, 0, IDX_AUTH, ACL_CONNECT, },
-    { "CCC", h_ccc, 0, 0, 0, IDX_CCC, ACL_CONNECT, },
+    { "AUTH", h_auth, 1, 0, IDX_AUTH, ACL_CONNECT, },
+    { "CCC", h_ccc, 0, 0, IDX_CCC, ACL_CONNECT, },
 #endif
-    { "CDUP", h_cdup, 0, 1, 1, IDX_CDUP, ACL_LOGIN, },
-    { "CWD", h_cwd, 1, 1, 1, IDX_CWD, ACL_LOGIN, },
-    { "DELE", h_dele, 1, 1, 1, IDX_DELE, ACL_REAL, },
-    { "EPRT", h_eprt, 1, 0, 0, IDX_EPRT, ACL_LOGIN, },
-    { "EPSV", h_epsv, 0, 0, 0, IDX_EPSV, ACL_LOGIN, },
-    { "ESTA", h_esta, 0, 0, 0, IDX_ESTA, ACL_LOGIN, },
-    { "ESTP", h_estp, 0, 0, 0, IDX_ESTP, ACL_LOGIN, },
-    { "FEAT", h_feat, 0, 0, 0, IDX_FEAT, ACL_CONNECT, },
-    { "HASH", h_hash, 0, 0, 1, IDX_HASH, ACL_CONNECT, },
-    { "HELP", h_help, 0, 0, 0, IDX_HELP, ACL_CONNECT, },
-    { "HOST", h_host, 1, 0, 0, IDX_HOST, ACL_CONNECT, },
-    { "LANG", h_lang, 0, 0, 0, IDX_LANG, ACL_CONNECT, },
-    { "LIST", h_list, 0, 1, 1, IDX_LIST, ACL_LOGIN, },
-    { "LPRT", h_lprt, 1, 0, 0, IDX_LPRT, ACL_LOGIN, },
-    { "LPSV", h_lpsv, 0, 0, 0, IDX_LPSV, ACL_LOGIN, },
-    { "MDTM", h_mdtm, 1, 1, 1, IDX_MDTM, ACL_LOGIN, },
-    { "MFF", h_mff, 1, 1, 1, IDX_MFF, ACL_REAL, },
-    { "MFMT", h_mfmt, 1, 1, 1, IDX_MFMT, ACL_REAL, },
-    { "MKD", h_mkd, 1, 1, 1, IDX_MKD, ACL_LOGIN, },
-    { "MLSD", h_mlsd, 0, 1, 1, IDX_MLSD, ACL_LOGIN, },
-    { "MLST", h_mlst, 0, 1, 1, IDX_MLST, ACL_LOGIN, },
-    { "MODE", h_mode, 1, 0, 0, IDX_MODE, ACL_LOGIN, },
-    { "NLST", h_nlst, 0, 1, 1, IDX_NLST, ACL_LOGIN, },
-    { "NOOP", h_noop, 0, 0, 0, IDX_NOOP, ACL_LOGIN, },
-    { "OPTS", h_opts, 1, 0, 0, IDX_OPTS, ACL_CONNECT, },
-    { "PASS", h_pass, 1, 0, 0, IDX_PASS, ACL_CONNECT, },
-    { "PASV", h_pasv, 0, 0, 0, IDX_PASV, ACL_LOGIN, },
+    { "CDUP", h_cdup, 0, 1, IDX_CDUP, ACL_LOGIN, },
+    { "CWD", h_cwd, 1, 1, IDX_CWD, ACL_LOGIN, },
+    { "DELE", h_dele, 1, 1, IDX_DELE, ACL_REAL, },
+    { "EPRT", h_eprt, 1, 0, IDX_EPRT, ACL_LOGIN, },
+    { "EPSV", h_epsv, 0, 0, IDX_EPSV, ACL_LOGIN, },
+    { "ESTA", h_esta, 0, 0, IDX_ESTA, ACL_LOGIN, },
+    { "ESTP", h_estp, 0, 0, IDX_ESTP, ACL_LOGIN, },
+    { "FEAT", h_feat, 0, 0, IDX_FEAT, ACL_CONNECT, },
+    { "HASH", h_hash, 0, 1, IDX_HASH, ACL_LOGIN, },
+    { "HELP", h_help, 0, 0, IDX_HELP, ACL_CONNECT, },
+    { "HOST", h_host, 1, 0, IDX_HOST, ACL_CONNECT, },
+    { "LANG", h_lang, 0, 0, IDX_LANG, ACL_CONNECT, },
+    { "LIST", h_list, 0, 1, IDX_LIST, ACL_LOGIN, },
+    { "LPRT", h_lprt, 1, 0, IDX_LPRT, ACL_LOGIN, },
+    { "LPSV", h_lpsv, 0, 0, IDX_LPSV, ACL_LOGIN, },
+    { "MDTM", h_mdtm, 1, 1, IDX_MDTM, ACL_LOGIN, },
+    { "MFF", h_mff, 1, 1, IDX_MFF, ACL_REAL, },
+    { "MFMT", h_mfmt, 1, 1, IDX_MFMT, ACL_REAL, },
+    { "MKD", h_mkd, 1, 1, IDX_MKD, ACL_LOGIN, },
+    { "MLSD", h_mlsd, 0, 1, IDX_MLSD, ACL_LOGIN, },
+    { "MLST", h_mlst, 0, 1, IDX_MLST, ACL_LOGIN, },
+    { "MODE", h_mode, 1, 0, IDX_MODE, ACL_LOGIN, },
+    { "NLST", h_nlst, 0, 1, IDX_NLST, ACL_LOGIN, },
+    { "NOOP", h_noop, 0, 0, IDX_NOOP, ACL_LOGIN, },
+    { "OPTS", h_opts, 1, 0, IDX_OPTS, ACL_CONNECT, },
+    { "PASS", h_pass, 1, 0, IDX_PASS, ACL_CONNECT, },
+    { "PASV", h_pasv, 0, 0, IDX_PASV, ACL_LOGIN, },
 #ifdef WITH_SSL
-    { "PBSZ", h_pbsz, 1, 0, 0, IDX_PBSZ, ACL_CONNECT, },
+    { "PBSZ", h_pbsz, 1, 0, IDX_PBSZ, ACL_CONNECT, },
 #endif
-    { "PORT", h_port, 1, 0, 0, IDX_PORT, ACL_LOGIN, },
+    { "PORT", h_port, 1, 0, IDX_PORT, ACL_LOGIN, },
 #ifdef WITH_SSL
-    { "PROT", h_prot, 1, 0, 0, IDX_PROT, ACL_CONNECT, },
+    { "PROT", h_prot, 1, 0, IDX_PROT, ACL_CONNECT, },
 #endif
-    { "PWD", h_pwd, 0, 0, 0, IDX_PWD, ACL_LOGIN, },
-    { "QUIT", h_quit, 0, 0, 0, IDX_QUIT, ACL_CONNECT, },
-    { "RANG", h_rang, 1, 0, 0, IDX_RANG, ACL_LOGIN, },
-    { "REIN", h_rein, 0, 0, 0, IDX_REIN, ACL_CONNECT, },
-    { "REST", h_rest, 1, 0, 0, IDX_REST, ACL_LOGIN, },
-    { "RETR", h_retr, 1, 1, 1, IDX_RETR, ACL_LOGIN, },
-    { "RMD", h_rmd, 1, 1, 1, IDX_RMD, ACL_REAL, },
-    { "RNFR", h_rnfr, 1, 1, 1, IDX_RNFR, ACL_REAL, },
-    { "RNTO", h_rnto, 1, 1, 1, IDX_RNTO, ACL_REAL, },
-    { "SITE", h_noop, 1, 0, 0, IDX_SITE, ACL_CONNECT, },
-    { "SIZE", h_size, 1, 1, 1, IDX_SIZE, ACL_LOGIN, },
-    { "STAT", h_stat, 0, 0, 1, IDX_STAT, ACL_LOGIN, },
-    { "STOR", h_stor, 1, 1, 1, IDX_STOR, ACL_LOGIN, },
-    { "STOU", h_stou, 0, 1, 1, IDX_STOU, ACL_LOGIN, },
-    { "SYST", h_syst, 0, 0, 0, IDX_SYST, ACL_LOGIN, },
-    { "TYPE", h_type, 1, 0, 0, IDX_TYPE, ACL_LOGIN, },
-    { "USER", h_user, 1, 0, 0, IDX_USER, ACL_CONNECT, },
-    { "XCUP", h_cdup, 0, 1, 1, IDX_CDUP, ACL_LOGIN, },
-    { "XCWD", h_cwd, 1, 1, 1, IDX_CWD, ACL_LOGIN, },
-    { "XMKD", h_mkd, 1, 1, 1, IDX_MKD, ACL_LOGIN, },
-    { "XPWD", h_pwd, 0, 0, 0, IDX_PWD, ACL_LOGIN, },
-    { "XRMD", h_rmd, 1, 1, 1, IDX_RMD, ACL_REAL, },
-    { NULL, NULL, 0, 0, 0, 0, ACL_CONNECT, },
+    { "PWD", h_pwd, 0, 0, IDX_PWD, ACL_LOGIN, },
+    { "QUIT", h_quit, 0, 0, IDX_QUIT, ACL_CONNECT, },
+    { "RANG", h_rang, 1, 0, IDX_RANG, ACL_LOGIN, },
+    { "REIN", h_rein, 0, 0, IDX_REIN, ACL_CONNECT, },
+    { "REST", h_rest, 1, 0, IDX_REST, ACL_LOGIN, },
+    { "RETR", h_retr, 1, 1, IDX_RETR, ACL_LOGIN, },
+    { "RMD", h_rmd, 1, 1, IDX_RMD, ACL_REAL, },
+    { "RNFR", h_rnfr, 1, 1, IDX_RNFR, ACL_REAL, },
+    { "RNTO", h_rnto, 1, 1, IDX_RNTO, ACL_REAL, },
+    { "SITE", h_noop, 1, 0, IDX_SITE, ACL_CONNECT, },
+    { "SIZE", h_size, 1, 1, IDX_SIZE, ACL_LOGIN, },
+    { "STAT", h_stat, 0, 1, IDX_STAT, ACL_LOGIN, },
+    { "STOR", h_stor, 1, 1, IDX_STOR, ACL_LOGIN, },
+    { "STOU", h_stou, 0, 1, IDX_STOU, ACL_LOGIN, },
+    { "SYST", h_syst, 0, 0, IDX_SYST, ACL_LOGIN, },
+    { "TYPE", h_type, 1, 0, IDX_TYPE, ACL_LOGIN, },
+    { "USER", h_user, 1, 0, IDX_USER, ACL_CONNECT, },
+    { "XCUP", h_cdup, 0, 1, IDX_CDUP, ACL_LOGIN, },
+    { "XCWD", h_cwd, 1, 1, IDX_CWD, ACL_LOGIN, },
+    { "XMKD", h_mkd, 1, 1, IDX_MKD, ACL_LOGIN, },
+    { "XPWD", h_pwd, 0, 0, IDX_PWD, ACL_LOGIN, },
+    { "XRMD", h_rmd, 1, 1, IDX_RMD, ACL_REAL, },
+    { NULL, NULL, 0, 0, 0, ACL_CONNECT, },
 };
 
 struct service_req requests_site[] = {
-    { "CHECKMETHOD", h_site_checkmethod, 0, 0, 0, IDX_SITE_CHECKMTH,
+    { "CHECKMETHOD", h_site_checkmethod, 0, 0, IDX_SITE_CHECKMTH,
      ACL_LOGIN, },
-    { "CHECKSUM", h_site_checksum, 0, 1, 1, IDX_SITE_CHECKSUM, ACL_LOGIN, },
-    { "CHMOD", h_site_chmod, 1, 1, 1, IDX_SITE_CHMOD, ACL_REAL, },
-    { "GROUP", h_site_group, 1, 0, 0, IDX_SITE_GROUP, ACL_REAL, },
-    { "GROUPS", h_site_groups, 0, 0, 0, IDX_SITE_GROUPS, ACL_REAL, },
-    { "HELP", h_site_help, 0, 0, 0, IDX_SITE_HELP, ACL_CONNECT, },
-    { "ID", h_site_id, 0, 0, 0, IDX_SITE_ID, ACL_REAL, },
-    { "IDLE", h_site_idle, 0, 0, 0, IDX_SITE_IDLE, ACL_LOGIN, },
-    { "UMASK", h_site_umask, 0, 0, 1, IDX_SITE_UMASK, ACL_REAL, },
-    { NULL, NULL, 0, 0, 0, 0, ACL_CONNECT, },
+    { "CHECKSUM", h_site_checksum, 0, 1, IDX_SITE_CHECKSUM, ACL_LOGIN, },
+    { "CHMOD", h_site_chmod, 1, 1, IDX_SITE_CHMOD, ACL_REAL, },
+    { "GROUP", h_site_group, 1, 0, IDX_SITE_GROUP, ACL_REAL, },
+    { "GROUPS", h_site_groups, 0, 0, IDX_SITE_GROUPS, ACL_REAL, },
+    { "HELP", h_site_help, 0, 0, IDX_SITE_HELP, ACL_CONNECT, },
+    { "ID", h_site_id, 0, 0, IDX_SITE_ID, ACL_REAL, },
+    { "IDLE", h_site_idle, 0, 0, IDX_SITE_IDLE, ACL_LOGIN, },
+    { "UMASK", h_site_umask, 0, 1, IDX_SITE_UMASK, ACL_REAL, },
+    { NULL, NULL, 0, 0, 0, ACL_CONNECT, },
 };
 
 #else				/* __MAIN__ */

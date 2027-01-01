@@ -144,6 +144,22 @@ void auth_mavis(struct context *ctx, char *pass)
     DebugOut(DEBUG_PROC);
 }
 
+/* the state of a connection without login: no ids, no account settings of an earlier login */
+void login_clear(struct context *ctx)
+{
+    ctx->state = ST_conn;
+    ids_clear(ctx);
+    Xfree(&ctx->quota_path);	// the quota of the next user comes from its own MAVIS answer
+    ctx->quota_limit = 0;
+    ctx->quota_ondisk = 0;
+    ctx->umask_set = 0;	// the next login gets the umask of its answer or of the configuration
+    if (ctx->incoming) {
+	regfree(ctx->incoming);
+	free(ctx->incoming);
+	ctx->incoming = NULL;
+    }
+}
+
 static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 {
     char *r = NULL, *t, *u, *hd, *cwd;
@@ -158,14 +174,11 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	ctx->user &&
 	(t = av_get(avc, AV_A_USER)) && !strcmp(t, ctx->user) &&
 	(r = av_get(avc, AV_A_RESULT)) && !strcmp(r, AV_V_RESULT_OK) &&
-	(t = av_get(avc, AV_A_UID)) &&
-	(ctx->uid = (uid_t) strtoul(t, NULL, 10)) &&
-	(t = av_get(avc, AV_A_GID)) &&
-	(ctx->gid = (gid_t) strtoul(t, NULL, 10)) && (cwd = av_get(avc, AV_A_HOME)) && (u = av_get(avc, AV_A_ROOT)) && (strlen(u) < sizeof(ctx->root)))
+	(cwd = av_get(avc, AV_A_HOME)) && (u = av_get(avc, AV_A_ROOT)) && (strlen(u) < sizeof(ctx->root)) && !ids_parse(ctx, avc) && !ids_login(ctx))
 	strcpy(ctx->root, u);
     else {
 	char *er = av_get(avc, AV_A_USER_RESPONSE);
-	ctx->state = ST_conn;
+	login_clear(ctx);
 	ctx->authfailures++;
 	if (er)
 	    /* XXX ... this is obviously not LANG compliant */
@@ -200,9 +213,6 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 	    logerr("regcomp(%s) failed", t);
     }
 
-    if ((t = av_get(avc, AV_A_GIDS)))
-	groups_ascii2list(t, &(ctx->gids_size), ctx->gids);
-
     if ((t = av_get(avc, AV_A_UMASK))
 	&& (1 == sscanf(t, "%o", &ctx->umask)))
 	ctx->umask_set = 1;
@@ -215,19 +225,10 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
     for (i = ctx->rootlen - 1; i > -1 && ctx->root[i] == '/'; i--)
 	ctx->rootlen = i, ctx->root[i] = 0;
 
-    if (current_uid != ctx->uid || current_gid != ctx->gid) {
-	UNUSED_RESULT(seteuid(0));
-	setgroups(ctx->gids_size, ctx->gids);
-	UNUSED_RESULT(setegid(ctx->gid));
-	UNUSED_RESULT(seteuid(ctx->uid));
-	current_gid = ctx->gid;
-	current_uid = ctx->uid;
-    }
-
     if (chdir(ctx->rootlen ? ctx->root : "/") || stat(".", &st)) {
 	logerr("chdir/stat: %s (%s)", ctx->rootlen ? ctx->root : "/", ctx->user);
 	reply(ctx, MSG_550_No_access_to_rootdir);
-	ctx->state = ST_conn;
+	login_clear(ctx);
 	av_free(avc);
 	DebugOut(DEBUG_PROC);
 	return;
@@ -235,11 +236,14 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
 
     ctx->root_dev = st.st_dev, ctx->root_ino = st.st_ino;
 
+    // a relative home starts at the root, not at the directory of an earlier login
+    strcpy(ctx->cwd, ctx->root);
+    ctx->cwdlen = ctx->rootlen;
     hd = buildpath(ctx, cwd);
     if (!hd || (ctx->cwdlen = (u_int) strlen(hd)) >= sizeof(ctx->cwd)) {
 	logerr("buffer too small in %s:%d (%s/%s)", __FILE__, __LINE__, ctx->user, hd);
 	reply(ctx, MSG_551_Internal_error);
-	ctx->state = ST_conn;
+	login_clear(ctx);
 	av_free(avc);
 	DebugOut(DEBUG_PROC);
 	return;
@@ -253,11 +257,12 @@ static void auth_mavis_sync(struct context *ctx, av_ctx * avc)
     strcpy(ctx->home, ctx->cwd);
     ctx->homelen = ctx->cwdlen;
 
+    // a home equal to the root has no part below it: hd would point after the end of cwd
     hd = ctx->cwd + ctx->rootlen + 1;
-    if (*hd && chdir(hd)) {
+    if (ctx->cwdlen > ctx->rootlen && *hd && chdir(hd)) {
 	logerr("chdir: %s (%s)", hd, ctx->user);
 	reply(ctx, MSG_550_No_access_to_homedir);
-	ctx->state = ST_conn;
+	login_clear(ctx);
 	av_free(avc);
 	DebugOut(DEBUG_PROC);
 	return;

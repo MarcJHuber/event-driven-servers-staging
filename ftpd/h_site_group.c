@@ -24,7 +24,8 @@ void h_site_group(struct context *ctx, char *arg)
     else
 	for (i = 0; i < ctx->gids_size && strcmp(arg, lookup_gid(ctx, ctx->gids[i])); i++);
 
-    if (i < ctx->gids_size) {
+    // the new group is installed before the reply: a refused or failed change keeps the old one
+    if (i < ctx->gids_size && !ids_group(ctx, ctx->gids[i])) {
 	ctx->gid = ctx->gids[i];
 	reply(ctx, MSG_200_Group_id_changed);
     } else if (i == ctx->gids_size)

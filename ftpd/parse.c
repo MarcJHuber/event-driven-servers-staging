@@ -81,11 +81,12 @@ void checkcmd(struct context *ctx, char *cmd)
     struct service_req *cmds = requests;
     set64 req = ctx->requests, req_dunno = ctx->requests_dunno, req_log = ctx->requests_log;
     struct acl_set **ras = requests_aclset;
-    char *cpy = alloca(strlen(cmd) + 1), *arg = NULL, *site = NULL;
+    char *cpy = alloca(strlen(cmd) + 1), *arg = NULL, *site = NULL, *list_other = NULL;
 
     Debug((DEBUG_COMMAND, "+ %s (%s)\n", __func__, cmd));
     strcpy(cpy, cmd);
     ctx->regex_error = 0;
+    list_target_clear();
 
   try_site:
 
@@ -160,6 +161,14 @@ void checkcmd(struct context *ctx, char *cmd)
 	return;
     }
 
+    // each command of a logged-in session runs with its ids, also the lookups of its listing target
+    if (!site && ctx->state == ST_pass) {
+	void (*h)(struct context *, char *) = cmds[i].handler;
+	ids_session(ctx);
+	if (h == h_list || h == h_nlst || h == h_mlsd || (h == h_stat && arg && *arg))
+	    list_other = list_target_set(ctx, h == h_mlsd ? List_mlsd : (h == h_nlst ? List_nlst : List_list), h == h_stat, arg);
+    }
+
     if (SET64_ISSET(i, req_dunno)) {
 	int res = 0, rule_log;
 	size_t n;
@@ -186,6 +195,13 @@ void checkcmd(struct context *ctx, char *cmd)
 	    path = ctx->filename;	// without an argument they use the file of the last transfer or checksum (checksum_start())
 
 	res = eval_acl_set(ctx, ras[i], arg, path, 0, &rule_log);
+
+	// a listing of another directory than the argument (an option or a pattern): the rules must permit it too
+	if (res == S_permit && list_other) {
+	    int other_log;
+	    res = eval_acl_set(ctx, ras[i], arg, list_other, 0, &other_log);
+	    rule_log |= other_log;
+	}
 
 	// CWD "~" enters the path below the home directory if the literal path does not exist: the rules must permit both
 	if (res == S_permit && cmds[i].handler == h_cwd && t && (home = cwd_home_arg(ctx, t)) && (path = buildpath(ctx, home))) {
@@ -234,16 +250,6 @@ void checkcmd(struct context *ctx, char *cmd)
 	arg = NULL;
 	if (cmd)
 	    goto try_site;
-    }
-
-    if (cmds[i].changeuid && (current_uid != ctx->uid || current_gid != ctx->gid || update_ids)) {
-	UNUSED_RESULT(seteuid(0));
-	setgroups(ctx->gids_size, ctx->gids);
-	UNUSED_RESULT(setegid(ctx->gid));
-	UNUSED_RESULT(seteuid(ctx->uid));
-	current_gid = ctx->gid;
-	current_uid = ctx->uid;
-	update_ids = 0;
     }
 
     ftp_log(ctx, LOG_COMMAND | ((do_log || SET64_ISSET(i, req_log)) ? LOG_OVERRIDE : 0), (!site && (i == idx_pass)

@@ -95,15 +95,8 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     Xfree(&ctx->vhost);
     Xfree(&ctx->uservhost);
     Xfree(&ctx->visited_dirs);
-    Xfree(&ctx->quota_path);	// the quota of the next user comes from its own MAVIS answer
-    ctx->quota_limit = 0;
-    ctx->quota_ondisk = 0;
     ctx->dbuf = buffer_free_all(ctx->dbuf);
-    if (ctx->incoming) {
-	regfree(ctx->incoming);
-	free(ctx->incoming);
-	ctx->incoming = NULL;
-    }
+    login_clear(ctx);
 
     ctx->multiline_banners = 1;
     ctx->real = ctx->anonymous = 0;
@@ -111,9 +104,6 @@ void h_rein(struct context *ctx, char *arg __attribute__((unused)))
     ctx->io_offset = 0;
     ctx->io_offset_start = 0;
     ctx->io_offset_end = -1;
-    ctx->state = ST_conn;
-    ctx->uid = -1;
-    ctx->gid = -1;
     ctx->mlst_facts = MLST_fact_size | MLST_fact_modify | MLST_fact_type | MLST_fact_unique | MLST_fact_perm;
 
     ctx->pst_valid = 0;

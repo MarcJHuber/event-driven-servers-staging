@@ -126,7 +126,7 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE GROUP</literal> may be used to switch to another
-        group id.</para>
+        group id of the session. The group id 0 is not permitted.</para>
       </listitem>
       <listitem>
         <para><literal>SITE GROUPS</literal> displays the available group ids
@@ -142,7 +142,10 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE UMASK</literal> displays or changes the current
-        <emphasis role="bold">umask</emphasis>.</para>
+        <emphasis role="bold">umask</emphasis>. The change applies until the
+        end of the login. After <literal>REIN</literal>, the next login gets
+        the umask of its <emphasis role="bold">MAVIS</emphasis> answer or of
+        the configuration.</para>
       </listitem>
       <listitem>
         <para><literal>SITE CHECKMETHOD</literal> selects a checksum method
@@ -150,7 +153,12 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
       </listitem>
       <listitem>
         <para><literal>SITE CHECKSUM</literal> calculates and displays
-        checksum values, as does <literal>HASH</literal>. The
+        checksum values, as does <literal>HASH</literal>.
+        <literal>HASH</literal> needs a login. Before
+        <literal>USER</literal>, the reply is 530. Between
+        <literal>USER</literal> and <literal>PASS</literal>, the reply is
+        502. Before the login, <literal>HELP</literal> does not show
+        <literal>HASH</literal>. <literal>FEAT</literal> shows it. The
         <literal>RANG</literal> command for specifying byte ranges is
         supported. <emphasis role="bold">wu-ftpd</emphasis>-like file
         conversions for <literal>.md5</literal> and <literal>.crc</literal>
@@ -214,6 +222,62 @@ STAT, STOR, STOU, SYST, TYPE, USER, XCUP, XCWD, XMKD, XPWD, XRMD
           idle.</para>
         </listitem>
       </itemizedlist>
+    </section>
+    <section>
+      <title>User and group ids</title>
+      <para>One <emphasis role="bold">ftpd</emphasis> process serves many
+      sessions. Before each command of a logged-in session, the process sets
+      its effective user id, group id and supplementary groups to those of the
+      session. It does this also before each part of a directory listing and
+      before each write of upload data.</para>
+      <para>The <emphasis role="bold">MAVIS</emphasis> answer gives the ids:
+      <literal>UID</literal>, <literal>GID</literal> and the optional
+      <literal>GIDS</literal> list. The login is refused (530) if the user id
+      or the group id is 0, is not a decimal number, or is too large. The
+      largest value of the id type (-1, 4294967295 on most systems) is too
+      large. The login is also refused if an entry of
+      <literal>GIDS</literal> is not a decimal number or is too large, or if
+      <literal>GIDS</literal> has more entries than the system permits.
+      Blanks before and after a number are permitted. The group 0 is
+      permitted in <literal>GIDS</literal>. Without <literal>GIDS</literal>,
+      or with an empty <literal>GIDS</literal>, the session has no
+      supplementary groups.</para>
+      <para>A <literal>HOME</literal> without a leading <literal>/</literal>
+      starts at the root directory of the session.</para>
+      <para>Only a process with the effective user id 0 can set the ids. A
+      process that cannot set them accepts only a login with its own user id,
+      group id and groups. This is a process of another user, or a process
+      with the effective user id 0 in a user namespace that does not permit
+      <literal>setgroups</literal>(2). The process writes a log message at
+      start and at each refused login. A process with the effective user id 0
+      in such a namespace refuses every login, because the user id 0 is not
+      permitted for a session.</para>
+      <para>If the process cannot set the ids of a login, the login is refused
+      (530). If it cannot set the group that <literal>SITE GROUP</literal>
+      selects, the command fails (550). If it cannot set the ids of a session
+      again, or its own ids, it writes a log message and stops. Its other
+      sessions end. The master process starts a new process for new
+      connections. In single-process mode, the daemon stops.</para>
+      <para>Some steps use the ids of the process at its start: the bind of an
+      active data connection to the port below 1024, the quota file, the
+      banner and goodbye files before the login, and the directory of
+      <literal>tls ca-path</literal> in a TLS handshake. A process that can
+      set ids uses no supplementary groups for these steps. A process that
+      cannot set ids keeps the groups that it had at its start. Keep these
+      files in directories that users cannot write.</para>
+      <para>An anonymous upload creates the file or the directory with the ids
+      of the owner of the upload directory. An upload directory that belongs
+      to the user id 0 is refused (550, log message), and its
+      <literal>Perm</literal> fact has no <literal>c</literal> and no
+      <literal>m</literal>. The group id 0 is permitted. If the process
+      cannot set the ids of the owner, the command fails (550). A process that
+      cannot set ids accepts only upload directories with its own user id
+      and group id.</para>
+      <para><literal>MFF</literal> changes <literal>UNIX.group</literal> and
+      <literal>UNIX.mode</literal> only on a file of the session user. It
+      changes <literal>UNIX.group</literal> with the ids of the session. The
+      reply is 550 if the process cannot open such a file (for example, a
+      file with the mode 0200), or if the change fails.</para>
     </section>
     <section>
       <title>Event mechanism selection</title>
@@ -1930,6 +1994,19 @@ rewrite "^/tmp/test/(..)$"      "/tmp/test"
 rewrite "^/tmp/test/../.*$"     "$0"                     L
 rewrite "^/tmp/test/(..)(.*)"   "/tmp/gaga/${1}/${1}$2"  L
 rewrite "^/tmp/test123"         "$0"                     R</screen>
+      <para>For the <literal>Perm</literal> facts <literal>c</literal> and
+      <literal>m</literal> of a directory entry other than
+      <literal>.</literal>, <literal>MLSD</literal> applies the rules to the
+      listed directory (the path after the rules) and the name of the entry.
+      If the path of the listed directory is absolute, this is the path that
+      the name gets after <literal>CWD</literal> into the directory. Thus a
+      rule that matches its own result applies again to the path of the
+      entry, as it does for <literal>MLST</literal> of the name after
+      <literal>CWD</literal>. If the rules change the path of the entry to
+      a relative path, the entry gets no <literal>c</literal> and no
+      <literal>m</literal>, because a relative path has no fixed start
+      directory. The entry <literal>.</literal> gets the facts
+      of <literal>MLST</literal> of the listed directory.</para>
     </section>
     <section>
       <title>TLS support</title>
@@ -2039,9 +2116,19 @@ rewrite "^/tmp/test123"         "$0"                     R</screen>
   </section>
   <section>
     <title>Wildcard patterns</title>
-    <para>Limited file name globbing for the <literal>LIST</literal> and
-    <literal>NLST</literal> commands is implemented for files in the current
-    working directory.</para>
+    <para>Limited file name globbing for the <literal>LIST</literal>,
+    <literal>NLST</literal> and <literal>STAT</literal> commands is
+    implemented for files in the current working directory.</para>
+    <para>An argument that names a file or a directory lists that object,
+    also if the name looks like a pattern or an option. Else, an argument
+    without a <literal>/</literal> is a pattern, or for
+    <literal>LIST</literal> and <literal>NLST</literal> an option if it
+    starts with <literal>-</literal>. A pattern selects entries of the
+    directory that <literal>LIST</literal> without an argument lists, after
+    the rewrite rules. An option lists that directory, and
+    <literal>NLST</literal> keeps its format and the
+    <literal>nlst = files-only</literal> setting. The command rules must
+    permit the argument and that directory.</para>
     <para>Recognized glob patterns are:</para>
     <itemizedlist>
       <listitem>

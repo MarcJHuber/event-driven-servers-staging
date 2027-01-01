@@ -73,8 +73,6 @@ int main(int argc, char **argv, char **envp)
 
     mavis_detach();
 
-    real_uid = getuid();
-    real_gid = getgid();
     common_data.pid = getpid();
 
 
@@ -100,7 +98,7 @@ int main(int argc, char **argv, char **envp)
     setup_sig_segv(common_data.coredumpdir, common_data.gcorepath, common_data.debug_cmd);
     setup_sig_bus();
 
-    setgroups(0, NULL);
+    ids_init();
     umask(0);
     message_init();
     md_init();
