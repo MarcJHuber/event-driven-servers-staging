@@ -6102,6 +6102,7 @@ mavis module = external {
       <para>UDP RADIUS sessions will be accepted only if a matching key (shared secret) exits. You can define that in <literal>host</literal> context:</para>
       <screen xml:space="preserve">    radius.key = mysecretkey</screen>
       <para><emphasis>RADSEC</emphasis> doesn't need this key definition.</para>
+      <para>On Linux, a socket of another local user can bind the UDP port of a RADIUS/UDP or RADIUS/DTLS listener (see <literal>protocol</literal> in the spawnd manual).</para>
       <para>Because the daemon detects the protocol, by default each listener takes each protocol: a listener for TACACS+ can also take RADIUS if a RADIUS dictionary is configured (the realm and the device settings still apply). Set <literal>aaa.protocol</literal> for each <emphasis role="bold">spawnd</emphasis> listener, for example:</para>
       <screen xml:space="preserve">id = spawnd {
         listen { port = 49 aaa.protocol = tacacs.tcp }
