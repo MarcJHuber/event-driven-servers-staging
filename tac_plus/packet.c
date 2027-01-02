@@ -682,6 +682,7 @@ void cleanup_session(tac_session * session, int may_clean_ctx)
 
     if (session->user && session->user_is_session_specific)
 	free_user(session->user);
+    release_session_users(session);
 
     if (session->resumefn)
 	io_sched_del(ctx->io, session, (void *) resume_session);

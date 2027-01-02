@@ -227,12 +227,19 @@ typedef struct {
     tac_realm *realm;
     tac_realm *mavis_realm;	/* for local users only */
     u_int debug;		/* debug flags */
+    u_int holders;		/* sessions that hold this MAVIS user, see hold_session_user() */
      TRISTATE(chalresp);
      TRISTATE(hushlogin);
      BISTATE(passwd_oneshot);
      BISTATE(fallback_only);
+     BISTATE(dropped);		/* free_user() came while sessions held it: the last release frees it */
     char name[1];		/* username */
 } tac_user;
+
+struct held_user {
+    tac_user *user;
+    struct held_user *next;
+};
 
 struct config {
     uid_t userid;		/* run as this user */
@@ -555,6 +562,7 @@ struct tac_session {
     struct context *ctx;
     mem_t *mem;
     tac_user *user;
+    struct held_user *held_users;	/* MAVIS users that session data can point into, the last one first */
     struct in6_addr nac_address;	/* host byte order */
     char *username;
     char *username_default;
@@ -744,6 +752,8 @@ int parse_user_profile_list(struct sym *, tac_user *, enum token, char *);
 void parse_log(struct sym *, tac_realm *);
 tac_user *new_user(char *, enum token, tac_realm *);
 void free_user(tac_user *);
+void hold_session_user(tac_session *);
+void release_session_users(tac_session *);
 void cfg_init(void);
 enum token tac_keycode(char *);
 char *eval_taglist(tac_session *, tac_user *);
