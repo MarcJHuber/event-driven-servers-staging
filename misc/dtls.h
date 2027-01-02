@@ -10,9 +10,16 @@
 #include "misc/net.h"
 
 #define DTLS_PENDING_SECONDS 5	// one HelloRetryRequest round trip, and two resends of the ClientHello (1 s, 2 s)
+#define DTLS_PENDING_LIMIT 30	// seconds after its start: a handshake that waits ends, also when its client keeps sending
 #if defined(DTLS1_3_VERSION) && !defined(OPENSSL_IS_BORINGSSL)
 #define DTLS_PENDING		// a DTLS 1.3 handshake, or one of a ClientHello in fragments, waits for the ClientHello with the cookie in its worker
 #define DTLS_PENDING_MAX 256	// as the DTLS listener of OpenSSL, and at most a quarter of the descriptors
+#endif
+#if OPENSSL_VERSION_NUMBER >= 0x30200000 && !defined(OPENSSL_IS_BORINGSSL)
+#define DTLS_RBIO_DGRAM		// BIO_s_dgram_mem(): one BIO_write() is one datagram (LibreSSL has a lower version number)
+#endif
+#if defined(DTLS_PENDING) && !defined(DTLS_RBIO_DGRAM)
+#error "a DTLS handshake that waits for its cookie needs BIO_s_dgram_mem()"
 #endif
 
 u_int dtls_default_versions(void);
@@ -54,6 +61,7 @@ time_t dtls_cookie_now(void);
 int dtls_cookie_make(const struct dtls_cookie_input *in, time_t at, int age, u_char *cookie);
 int dtls_cookie_check(const struct dtls_cookie_input *in, time_t at, const u_char *cookie, size_t len);
 int dtls_make_hvr(const struct dtls_cookie_input *in, time_t at, const u_char *hello, size_t len, u_char *hvr);
+int dtls_hello_only(const u_char *data, size_t len);
 
 // The decision for the first datagram of a new client (dtls_hello_classify())
 enum dtls_hello_next {
@@ -70,7 +78,21 @@ enum dtls_hello_next dtls_hello_classify(const u_char *data, size_t len, u_int v
 					 int (*can_wait)(void *arg, int hvr_alternative), void *arg, struct dtls_hello *hello, int *parsed);
 #endif
 
+// The read BIO of a DTLS server SSL that gets its datagrams through dtls_rbio_write()
+BIO *dtls_rbio_new(void);
+
+// The input of a handshake that waits for its cookie, from its start until SSL_accept() returns 1
+struct dtls_pending_input;
+
+// For each datagram of the peer; in: NULL if the handshake did not wait, or is complete (dtls_pending_done()).
+// -1: a BIO error, or waiting without in (end the handshake); 0: dropped, nothing written, no change;
+// 1: taken (zero or more records written); 2: taken, and it renews the time of the handshake that waits.
+int dtls_rbio_write(BIO *rbio, struct dtls_pending_input *in, int waiting, u_char *data, size_t len);
+
 #ifdef DTLS_PENDING
+struct dtls_pending_input *dtls_pending_input_new(void);
+// Frees the input and sets *in to NULL; a second call does nothing.
+void dtls_pending_done(struct dtls_pending_input **in);
 int dtls_gate_push(SSL *ssl, struct dtls_gate *gate);
 #endif
 #endif

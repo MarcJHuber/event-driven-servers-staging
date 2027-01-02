@@ -65,6 +65,7 @@ from tactest.daemon import (alive, binary, candidate_ports, complete_lines, exit
                             proc_stat, process_title, sigstop, spawnd_queue, udp_sockets, unix_diag_missing)
 from tactest.failing_alloc import FailingAlloc, cannot_fail_alloc
 from test_eap import CRL_PL_MODULE, CrlPerlModuleBasedir, chain_file, crl_names, crl_perl_missing, revoke
+from test_mavis import anonymous_bytes
 from test_process import DoneMessagesWaitForSpawnd, resume
 
 TACTEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tactest")
@@ -2553,12 +2554,13 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
         """A small first ClientHello: one key share."""
         return dtls_first_hello(self.ca.cert, self.certs["certnas"], version, options=["-groups", groups])
 
-    def held_cookie(self, d, timeout=10.0, cert=None, keep=(), version="-dtls1_3"):
+    def held_cookie(self, d, timeout=10.0, cert=None, keep=(), version="-dtls1_3", options=()):
         """A DTLS 1.3 client through a relay that holds its ClientHello with the cookie: (relay, sock, held).
 
         The first ClientHello is not in fragments, so the handshake waits for its cookie without a user.
         keep: earlier results of held_cookie(). Their handshakes end 5 s after the last datagram of their client, so
         while this client starts, their relays send the first ClientHello again, and drop the replies (kept()).
+        options: more s_client options.
         """
         held, offsets, first = [], set(), []
 
@@ -2581,7 +2583,7 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 stack.enter_context(self.kept(r))
             # one key share: the ClientHello stays in one datagram
             sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, cert or self.certs["certnas"],
-                                  timeout=timeout, version=version, options=["-groups", "X25519"])
+                                  timeout=timeout, version=version, options=["-groups", "X25519"] + list(options))
             self.addCleanup(sock.close)
             deadline = time.monotonic() + 10
             while not held:
@@ -2639,6 +2641,18 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
     def test_dtls13_only_client_gets_an_access_accept(self):
         sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
                               timeout=10.0, version="-dtls1_3")
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_long_client_chain_after_the_cookie(self):
+        """After the cookie, a client chain of more than 20 KB passes: a handshake that waits takes only ClientHello
+        messages up to 18432 bytes, but this limit ends at the cookie."""
+        crt, key = self.certs["certnas"]
+        chain = chain_file(self.ca, crt, 60)
+        with open(self.ca.cert) as f:
+            self.assertGreater(60 * len(ssl.PEM_cert_to_DER_cert(f.read())), 20000, "the bytes of the chain")
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, (crt, key), timeout=10.0,
+                              version="-dtls1_3", options=["-cert_chain", chain])
         r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
         self.assertEqual(r.code_name, "Access-Accept", r)
 
@@ -2940,6 +2954,16 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
                 self.assertHelloRetryRequest(replies[0])
                 self.assertLessEqual(len(replies[0]), len(hello))
 
+    @unittest.skipUnless(LINUX, "the user count of spawnd from its process title")
+    def test_hello_with_later_records_gets_nothing(self):
+        """A first ClientHello of DTLS 1.3 only with other records in its datagram does not wait: it gets no
+        HelloRetryRequest, and nothing stays."""
+        hello = self.hello13()
+        datagram = hello + later_messages(int.from_bytes(hello[5:11], "big") + 1, 1400 - len(hello))[0]
+        before = self.daemon.users()
+        self.assertEqual(self.replies(datagram, wait=1.0), [])
+        self.assertNoNewUser(before)
+
     def test_no_more_bytes_than_the_hello_before_the_cookie(self):
         """Before the cookie, the bytes to the address stay at most the bytes from it, for all datagrams together.
 
@@ -3009,6 +3033,433 @@ class RadiusOverDtlsAnyVersion(RadiusOverDtls):
             while waiting() and time.monotonic() < deadline:
                 time.sleep(0.1)
             self.assertFalse(waiting(), "the socket of the handshake is still open")
+
+    def hello_retry_request(self, s, hello):
+        """Send hello from s, and receive the HelloRetryRequest. The record sequence number after the one of hello."""
+        s.send(hello)
+        self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+        self.assertHelloRetryRequest(s.recv(65535))
+        return int.from_bytes(hello[5:11], "big") + 1
+
+    @unittest.skipUnless(LINUX, "the memory of the workers is read from /proc")
+    def test_later_messages_before_the_cookie_are_not_kept(self):
+        """Before the cookie, OpenSSL gets only the records of a ClientHello.
+
+        OpenSSL keeps the fragments of each later handshake message (up to 10 messages): the workers grew with them.
+        """
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello, socks = self.hello13(), []
+        for _ in range(16):
+            socks.append(self.client(d))
+            seq = self.hello_retry_request(socks[-1], hello)
+        workers = d.workers()
+        before = sum(anonymous_bytes(pid) for pid in workers)
+        for s in socks:
+            for datagram in later_messages(seq):
+                s.send(datagram)
+        time.sleep(1)
+        grown = sum(anonymous_bytes(pid) for pid in workers) - before
+        self.assertLess(grown, 1 << 20, "the workers grew by %d kB" % (grown >> 10))
+
+    @needs_udp_diag
+    def test_later_messages_before_the_cookie_do_not_keep_the_handshake(self):
+        """Only a ClientHello keeps a handshake that waits for its cookie, not other datagrams of its client."""
+        s = self.client()
+        seq = self.hello_retry_request(s, self.hello13())
+        deadline = time.monotonic() + self.PENDING_SECONDS + self.PENDING_LATE
+        while time.monotonic() < deadline:
+            s.send(later_messages(seq)[0])
+            seq += 1000
+            time.sleep(0.5)
+        self.assertHandshakeEnds(self.daemon, s, 0.2)
+
+    def test_long_client_hello_before_the_cookie_is_dropped(self):
+        """Before the cookie, a handshake takes no second ClientHello above 18432 bytes: a fragment of one that
+        declares 100000 bytes is dropped (debug log), and the ClientHello with the cookie then completes the
+        handshake."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        relay, sock, held = self.held_cookie(d)
+        datagram = dtls_record(22, dtls_fragment(1, 1, 100000, 4096, b"\0"), 100)
+        with open(d.stderr_path) as f:
+            f.seek(0, os.SEEK_END)
+            relay.back.send(datagram)
+            self.release_cookie(d, relay, sock, held)
+            log = f.read()
+        self.assertIn("DTLS handshake of 127.0.0.1: a datagram of %d bytes dropped before the cookie" % len(datagram), log)
+
+    @needs_udp_diag
+    def test_first_datagrams_above_the_read_buffer(self):
+        """The datagrams that come before the worker takes the handshake go into its read BIO together. Alert records
+        in the body of a ClientHello fragment after 16 KB must not end the handshake. The fragments declare 65000
+        bytes: each one is dropped (debug log). spawnd stops while the datagrams come, so it gives them to the worker
+        in one batch."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        hello = self.hello13()
+        seq = int.from_bytes(hello[5:11], "big") + 1
+        size = 4000     # spawnd passes datagrams up to 4096 bytes
+        datagrams, total = [hello], len(hello)
+        while total + size < 16500:
+            datagrams.append(dtls_record(22, dtls_fragment(1, 0, 65000, total, bytes(size - 25)), seq + len(datagrams)))
+            total += size
+        alerts = b"".join(dtls_record(21, b"\x02\x28", seq + 1000 + i) for i in range(size // 15))
+        datagrams.append(dtls_record(22, dtls_fragment(1, 0, 65000, total, alerts[:size - 25]), seq + len(datagrams)))
+        s = self.client(d)
+        with open(d.stderr_path) as f:
+            f.seek(0, os.SEEK_END)
+            sigstop(d.pid)
+            try:
+                for datagram in datagrams:
+                    s.send(datagram)
+            finally:
+                os.kill(d.pid, signal.SIGCONT)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            self.assertHelloRetryRequest(s.recv(65535))
+            time.sleep(0.5)
+            self.assertIn(s.getsockname(), [remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])],
+                          "the handshake ended")
+            log = f.read()
+        dropped = re.findall(r"DTLS handshake of 127\.0\.0\.1: a datagram of (\d+) bytes dropped before the cookie", log)
+        self.assertEqual(dropped, [str(len(x)) for x in datagrams[1:]], log)
+
+    def test_handshake_takes_only_client_hello_records_before_the_cookie(self):
+        """Before the cookie, a datagram with a record that is not a ClientHello fragment of message sequence 0 or 1
+        is dropped (debug log). The ClientHello with the cookie then completes the handshake."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP, debug=1 << 5)     # DEBUG_PACKET_FLAG
+        relay, sock, held = self.held_cookie(d)
+        hello = held[0]
+        seq = int.from_bytes(hello[5:11], "big") + 100
+        later = dtls_record(22, dtls_fragment(11, 2, 100, 0, bytes(100)), seq)
+        datagrams = {
+            "a later handshake message": later,
+            "a ClientHello of message sequence 2": hello[:17] + (2).to_bytes(2, "big") + hello[19:],
+            "a ClientHello of epoch 1": hello[:3] + (1).to_bytes(2, "big") + hello[5:],
+            "an alert": dtls_record(21, b"\x02\x28", seq + 1),
+            "application data": dtls_record(23, bytes(32), seq + 2),
+            "a DTLS 1.3 record": b"\x2c" + (7).to_bytes(2, "big") + (32).to_bytes(2, "big") + bytes(32),
+            "a ClientHello and a later message": hello + later,
+            "a record longer than the datagram": hello[:-1],
+            "a second ClientHello above 18432 bytes": dtls_record(22, dtls_fragment(1, 1, 18433, 100, bytes(10)), seq + 3),
+            "a first ClientHello of another length": dtls_record(22, dtls_fragment(1, 0, len(relay.first[0]), 100, bytes(10)), seq + 4),
+        }
+        with open(d.stderr_path) as f:
+            f.seek(0, os.SEEK_END)
+            for datagram in datagrams.values():
+                relay.back.send(datagram)
+            self.release_cookie(d, relay, sock, held)
+            log = f.read()
+        dropped = re.findall(r"DTLS handshake of 127\.0\.0\.1: a datagram of (\d+) bytes dropped before the cookie", log)
+        self.assertEqual(dropped, [str(len(x)) for x in datagrams.values()], log)
+
+    def release_in_fragments(self, d, relay, sock, held, offset):
+        """As release_cookie(), but the ClientHello with the cookie comes in two fragments in two datagrams, and the
+        relay drops the resends of the client."""
+        relay.drop = lambda datagram, from_server: not from_server and any(t == 1 and seq == 1 for t, seq, _ in dtls_handshake(datagram))
+        for datagram in dtls_fragments(held[0], [offset]):
+            relay.back.send(datagram)
+        r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @staticmethod
+    def alert_fragment(msg_seq, msg_len, offset, record_len):
+        """A ClientHello fragment in a record of record_len bytes, with an alert record at offset 1 of its data. A
+        record layer that reads the body of the record as records gets the alert."""
+        data = b"\0" + dtls_record(21, b"\x02\x28", 1000)
+        data += bytes(record_len - 12 - len(data))
+        return dtls_record(22, dtls_fragment(1, msg_seq, msg_len, offset, data), 50)
+
+    def test_record_number_far_ahead_before_the_cookie(self):
+        """A ClientHello fragment with the record sequence number 2^40 must not make the ClientHello with the cookie
+        an old record for OpenSSL."""
+        relay, sock, held = self.held_cookie(self.daemon)
+        first = relay.first[0]
+        msg_len = int.from_bytes(first[14:17], "big")
+        relay.back.send(dtls_record(22, dtls_fragment(1, 0, msg_len, 1, first[26:27]), 1 << 40))
+        self.release_cookie(self.daemon, relay, sock, held)
+
+    def test_first_hello_of_two_lengths_before_the_cookie(self):
+        """While the first ClientHello is in fragments, a fragment of another length is dropped: the ClientHello
+        completes, and gets the HelloRetryRequest. OpenSSL did not read the body of that fragment, and then read it as
+        the next message (here a Finished message)."""
+        hello = self.hello13()
+        first, rest = dtls_fragments(hello, [100])
+        msg_len = int.from_bytes(hello[14:17], "big")
+        with self.client() as s:
+            s.send(first)
+            s.send(dtls_record(22, dtls_fragment(1, 0, msg_len + 10, 100, dtls_fragment(20, 0, 0, 0, b"")), 5))
+            s.send(rest)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            self.assertHelloRetryRequest(s.recv(65535))
+
+    def test_second_hello_of_two_lengths_before_the_cookie(self):
+        """A fragment of the second ClientHello with another length between the two datagrams of the real one: the
+        handshake completes with the next resend of the client."""
+        relay, sock, held = self.held_cookie(self.daemon)
+        msg_len = int.from_bytes(held[0][14:17], "big")
+        a, b = dtls_fragments(held[0], [60])
+        relay.back.send(a)
+        relay.back.send(dtls_record(22, dtls_fragment(1, 1, msg_len + 10, 100, bytes(20)), 60))
+        relay.back.send(b)
+        relay.drop = lambda datagram, from_server: False
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_records_above_the_fragment_limit_in_the_second_hello(self):
+        """A first ClientHello with max_fragment_length L sets the record limit of OpenSSL before the cookie (RFC 6066
+        4). A longer ClientHello record ended the handshake: up to L + 320 bytes as too long, above that because
+        OpenSSL reads its body as records (here an alert). Here: a fragment of the second ClientHello of another
+        length in such a record, then the real one in one record, or in two datagrams."""
+        for limit in (1024, 2048, 4096):
+            for record_len in (limit + 100, limit + 400):
+                for release in ("one record", "two datagrams"):
+                    with self.subTest(limit=limit, record=record_len, release=release):
+                        relay, sock, held = self.held_cookie(self.daemon, options=["-maxfraglen", str(limit)])
+                        relay.back.send(self.alert_fragment(1, record_len + 200, 100, record_len))
+                        if release == "one record":
+                            self.release_cookie(self.daemon, relay, sock, held)
+                        else:
+                            self.release_in_fragments(self.daemon, relay, sock, held, 60)
+
+    def test_records_above_the_fragment_limit_in_the_first_hello(self):
+        """As test_records_above_the_fragment_limit_in_the_second_hello, with a fragment of the first ClientHello of
+        its real length. The first datagram comes through spawnd (at most 4096 bytes), so the ClientHello cannot
+        hold such a fragment for the limit 4096."""
+        alpn = "radius/1.0," + ",".join("x%02d" % i + "y" * 200 for i in range(14))
+        for limit in (1024, 2048):
+            for record_len in (limit + 100, limit + 400):
+                with self.subTest(limit=limit, record=record_len):
+                    relay, sock, held = self.held_cookie(self.daemon, options=["-maxfraglen", str(limit), "-mtu", "9000", "-alpn", alpn])
+                    msg_len = int.from_bytes(relay.first[0][14:17], "big")
+                    self.assertGreater(msg_len, 100 + record_len, "the first ClientHello")
+                    relay.back.send(self.alert_fragment(0, msg_len, 100, record_len))
+                    self.release_cookie(self.daemon, relay, sock, held)
+
+    def test_longest_first_hello_gets_its_second_hello(self):
+        """A first ClientHello of about 16300 bytes (a long ALPN list) waits, and its second ClientHello, above
+        16384 bytes with the cookie, completes the handshake."""
+        def alpn(pad):
+            return "radius/1.0," + ",".join(["p%02d" % i + "y" * 196 for i in range(pad // 200)] + ["q" * (pad % 200)])
+
+        options = lambda pad: ["-groups", "X25519", "-alpn", alpn(pad)]
+        first_len = lambda pad: int.from_bytes(dtls_first_hello(self.ca.cert, self.certs["certnas"], "-dtls1_3", options(pad))[14:17], "big")
+        pad = 16300 - first_len(1) + 1
+        pad += pad % 200 == 0
+        self.assertTrue(16280 < first_len(pad) <= 16384, "the first ClientHello has %d bytes" % first_len(pad))
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_3", options=options(pad))
+        self.addCleanup(sock.close)
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @needs_udp_diag
+    def test_records_above_the_fragment_limit_512(self):
+        """As test_records_above_the_fragment_limit_in_the_second_hello for the limit 512. OpenSSL then cannot complete
+        DTLS 1.3 after the cookie, so only: the handshake does not end at the record."""
+        for record_len in (612, 912):
+            with self.subTest(record=record_len):
+                relay, sock, held = self.held_cookie(self.daemon, options=["-maxfraglen", "512"])
+                relay.back.send(self.alert_fragment(1, record_len + 200, 100, record_len))
+                time.sleep(0.5)
+                self.assertIn(relay.back.getsockname(), [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
+                              "the handshake ended")
+
+    @needs_udp_diag
+    def test_fragments_do_not_keep_the_handshake(self):
+        """Only a resend of the first ClientHello keeps a handshake that waits, not other ClientHello fragments."""
+        hello = self.hello13()
+        msg_len = int.from_bytes(hello[14:17], "big")
+        s = self.client()
+        seq = self.hello_retry_request(s, hello)
+        deadline = time.monotonic() + self.PENDING_SECONDS + self.PENDING_LATE
+        i = 0
+        while time.monotonic() < deadline:
+            s.send(dtls_record(22, dtls_fragment(1, 1, 1000, i, b"\0"), seq + i) if i % 2 else
+                   dtls_record(22, dtls_fragment(1, 0, msg_len, 1 + i % 50, hello[26 + i % 50:27 + i % 50]), seq + i))
+            i += 1
+            time.sleep(0.5)
+        self.assertHandshakeEnds(self.daemon, s, 0.2)
+
+    @needs_udp_diag
+    def test_handshake_that_waits_ends_at_its_time_limit(self):
+        """A resend of the first ClientHello keeps a handshake that waits, but it ends 30 s after its start: not
+        at the end of the 5 s before that (the resend at 26 s), and not later (the resend at 29 s)."""
+        hello = self.hello13()
+        limit = 30  # DTLS_PENDING_LIMIT
+        with self.client() as s:
+            me = s.getsockname()
+
+            def waiting():
+                return me in [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])]
+
+            start = time.monotonic()
+            s.send(hello)
+            resends, ended = [2, 6, 10, 14, 18, 22, 26, 29], None
+            while time.monotonic() < start + limit + self.PENDING_LATE + 1:
+                time.sleep(0.2)
+                if not waiting():   # before the next resend: it would start a new handshake
+                    ended = time.monotonic() - start
+                    break
+                if resends and time.monotonic() >= start + resends[0]:
+                    s.send(hello)
+                    resends.pop(0)
+            self.assertIsNotNone(ended, "the handshake still waits %.1f s after its start" % (time.monotonic() - start))
+            self.assertGreater(ended, limit - 1, "the handshake ended before its limit")
+            self.assertLess(ended, limit + self.PENDING_LATE, "the handshake ended after its limit")
+
+    @needs_udp_diag
+    def test_handshake_waits_after_the_hello_retry_request(self):
+        """The last fragment of the first ClientHello comes after 3.5 s: the handshake waits 5 s after the
+        HelloRetryRequest."""
+        first, rest = dtls_fragments(self.hello13(), [100])
+        with self.client() as s:
+            s.send(first)
+            time.sleep(3.5)
+            s.send(rest)
+            self.assertEqual(select.select([s], [], [], 5)[0], [s], "no HelloRetryRequest")
+            hrr = time.monotonic()
+            self.assertHelloRetryRequest(s.recv(65535))
+            time.sleep(self.PENDING_SECONDS - 1.5)
+            self.assertIn(s.getsockname(), [remote for remote, _ in udp_sockets(self.daemon.address, self.daemon.ports["dtls"])],
+                          "the handshake ended less than %d s after the HelloRetryRequest" % self.PENDING_SECONDS)
+            self.assertHandshakeEnds(self.daemon, s, hrr + self.PENDING_SECONDS + self.PENDING_LATE - time.monotonic())
+
+    def test_copies_of_the_first_hello_above_the_old_read_buffer(self):
+        """14 copies of the first ClientHello of a real client (about 20 KB) go to the worker in one batch, then the
+        client goes on. spawnd stops while the copies come, so it gives them to the worker in one batch."""
+        if not tls.client_has_group("X25519MLKEM768"):
+            self.skipTest("openssl s_client has no group X25519MLKEM768")
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        first = []
+
+        def drop(datagram, from_server):
+            if not from_server and not first:
+                first.append(datagram)
+                return True
+            return False
+
+        relay = LossyRelay((d.address, d.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0, version="-dtls1_3",
+                              options=["-groups", MLKEM_GROUPS])
+        self.addCleanup(sock.close)
+        self.assertTrue(wait_for(lambda: first, 5.0), "no ClientHello")
+        self.assertEqual([off for t, seq, off in dtls_handshake(first[0])], [0], "the first ClientHello is in fragments")
+        self.assertGreater(14 * len(first[0]), 16724, "the read buffer of OpenSSL")
+        sigstop(d.pid)
+        try:
+            for _ in range(14):
+                relay.back.send(first[0])
+        finally:
+            os.kill(d.pid, signal.SIGCONT)
+        r = self.radius("radius/dtls", daemon=d, listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @unittest.skipUnless(LINUX, "the memory of the workers is read from /proc")
+    @needs_udp_diag
+    def test_fragments_of_both_hellos_before_the_cookie_are_not_kept(self):
+        """Fragments of both ClientHello messages that declare 16384 bytes, after the first fragment: OpenSSL keeps
+        the first ClientHello of each handshake, and the worker collects the second one in the input that it made at
+        the start: about 15 KB for each handshake. When OpenSSL got the fragments of both, it was about 22 KB."""
+        d = self.start_daemon(self.CONFIG, listen=self.LISTEN, udp=self.UDP)
+        hello = self.hello13()
+        socks = []
+        for _ in range(32):
+            socks.append(self.client(d))
+            socks[-1].send(dtls_long_hello(hello, 16384, 1000))
+        time.sleep(0.5)
+        self.assertEqual(len({s.getsockname() for s in socks} & {remote for remote, _ in udp_sockets(d.address, d.ports["dtls"])}),
+                         len(socks), "handshakes that wait")
+        workers = d.workers()
+        before = sum(anonymous_bytes(pid) for pid in workers)
+        for s in socks:
+            records = [dtls_record(22, dtls_fragment(1, m, 16384, off, b"\0"), 10 + off // 64 + m) for m in (0, 1)
+                       for off in range(1024, 16384, 1024)]
+            for i in range(0, len(records), 8):
+                s.send(b"".join(records[i:i + 8]))
+        time.sleep(1)
+        grown = sum(anonymous_bytes(pid) for pid in workers) - before
+        self.assertLess(grown, len(socks) * 18 << 10, "the workers grew by %d kB" % (grown >> 10))
+
+    DTLS12_ALPN = "radius/1.0," + ",".join("x%02d" % i + "y" * 40 for i in range(8))
+
+    def dtls12_fragments(self, extra=(), alpn=None):
+        """s_client options of a DTLS 1.2 client whose first ClientHello is in two or more datagrams."""
+        return ["-mtu", "600", "-servername", "a" * 200 + ".example", "-alpn", alpn or self.DTLS12_ALPN] + list(extra)
+
+    def lossy(self, version, options, rules):
+        """A client through a relay that drops one datagram for each rule(datagram, from_server, handshake) that is
+        true; the client gets an Access-Accept."""
+        todo = list(rules)
+
+        def drop(datagram, from_server):
+            hs = list(dtls_handshake(datagram))
+            for rule in todo:
+                if rule(datagram, from_server, hs):
+                    todo.remove(rule)
+                    return True
+            return False
+
+        relay = LossyRelay((self.daemon.address, self.daemon.ports["dtls"]), drop)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0, version=version,
+                              options=options)
+        self.addCleanup(sock.close)
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(todo, [], "a datagram was not dropped")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    @staticmethod
+    def second_hello_datagram(datagram, from_server, hs):
+        return not from_server and any(t == 1 and seq == 1 and off == 0 for t, seq, off in hs)
+
+    @staticmethod
+    def server_hello_datagram(datagram, from_server, hs):
+        return from_server and any(t == 2 and seq == 1 for t, seq, off in hs)
+
+    def test_dtls12_client_with_max_fragment_length_512(self):
+        """A DTLS 1.2 client with max_fragment_length 512 whose first ClientHello (about 800 bytes) is in datagrams of
+        600 bytes: its records are above 512 bytes, and the handshake waits for its cookie."""
+        sock = tls.DtlsSocket((self.daemon.address, self.daemon.ports["dtls"]), self.ca.cert, self.certs["certnas"],
+                              timeout=10.0, version="-dtls1_2", options=self.dtls12_fragments(["-maxfraglen", "512"]))
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_dtls12_client_in_fragments_sends_its_flight_once(self):
+        """After the cookie, DTLS 1.2 goes on in epoch 0 with the record numbers of the client. They come after those
+        of the records that the handshake read before the cookie, else OpenSSL drops them and the client must send
+        them again."""
+        key_exchange = []
+
+        def count(datagram, from_server):
+            key_exchange.extend(1 for t, _, off in dtls_handshake(datagram) if not from_server and t == 16 and not off)
+            return False
+
+        relay = LossyRelay((self.daemon.address, self.daemon.ports["dtls"]), count)
+        self.addCleanup(relay.close)
+        sock = tls.DtlsSocket(("127.0.0.1", relay.port), self.ca.cert, self.certs["certnas"], timeout=10.0, version="-dtls1_2",
+                              options=self.dtls12_fragments())
+        self.addCleanup(sock.close)
+        r = self.radius("radius/dtls", listener="dtls", sock=sock, timeout=10.0).access_request("alice", "alicepw")
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertEqual(len(key_exchange), 1, "the ClientKeyExchange message was sent %d times" % len(key_exchange))
+
+    def test_dtls12_client_with_max_fragment_length_512_after_a_lost_datagram(self):
+        """After the cookie, the handshake drops a ClientHello that comes again. OpenSSL is past it, and read it as the
+        client sent it: records above 512 bytes ended the handshake."""
+        for name, rules, alpn in (
+                ("a datagram of the server flight", [self.server_hello_datagram], None),
+                ("a datagram of the second ClientHello", [self.second_hello_datagram],
+                 "radius/1.0," + ",".join("x%02d" % i + "y" * 40 for i in range(30)))):
+            with self.subTest(name):
+                self.lossy("-dtls1_2", self.dtls12_fragments(["-maxfraglen", "512"], alpn), rules)
+
+    def test_two_lost_datagrams_in_a_handshake_that_waits(self):
+        """The client sends the second ClientHello again, and the server sends a datagram of its flight again."""
+        for version, options in (("-dtls1_3", ["-groups", "X25519"]), ("-dtls1_2", self.dtls12_fragments()),
+                                 ("-dtls", ["-groups", MLKEM_GROUPS])):
+            with self.subTest(version):
+                if MLKEM_GROUPS in options and not tls.client_has_group("X25519MLKEM768"):
+                    self.skipTest("openssl s_client has no group X25519MLKEM768")
+                self.lossy(version, options, [self.second_hello_datagram, self.server_hello_datagram])
 
     def assertHandshakeEnds(self, d, s, seconds, msg="the socket of the handshake is still open"):
         """The socket of the worker for s closes within seconds."""
@@ -3997,6 +4448,45 @@ def dtls_handshake(d):
         if d[p] == 22 and d[p + 3:p + 5] == b"\0\0" and len(body) >= 12:     # epoch 0: not encrypted
             yield body[0], int.from_bytes(body[4:6], "big"), int.from_bytes(body[6:9], "big")
         p += 13 + len(body)
+
+
+def dtls_record(content_type, body, seq, epoch=0):
+    """A DTLS 1.2 record (RFC 6347 4.1) with record sequence number seq."""
+    return (bytes([content_type]) + b"\xfe\xfd" + epoch.to_bytes(2, "big") + seq.to_bytes(6, "big") + len(body).to_bytes(2, "big")
+            + body)
+
+
+def dtls_fragment(msg_type, msg_seq, msg_len, offset, data):
+    """A DTLS handshake fragment (RFC 6347 4.2.2): data at offset of a message of msg_len bytes."""
+    return (bytes([msg_type]) + msg_len.to_bytes(3, "big") + msg_seq.to_bytes(2, "big") + offset.to_bytes(3, "big")
+            + len(data).to_bytes(3, "big") + data)
+
+
+def later_messages(seq, size=1400):
+    """Datagrams of up to size bytes with one-byte fragments of 10 Certificate messages of 16384 bytes (message
+    sequence 2 to 11), one fragment for each page of each message, in records from record sequence number seq up."""
+    fragments = [dtls_fragment(11, m, 16384, off, b"\0") for m in range(2, 12) for off in range(0, 16384, 4096)]
+    records = [dtls_record(22, f, seq + i) for i, f in enumerate(fragments)]
+    out = [b""]
+    for r in records:
+        if len(out[-1]) + len(r) > size:
+            out.append(b"")
+        out[-1] += r
+    return out
+
+
+def dtls_long_hello(hello, msg_len, frag_len):
+    """The first fragment (frag_len bytes) of hello (one unfragmented ClientHello record) with a padding extension to
+    msg_len bytes."""
+    body = hello[25:25 + int.from_bytes(hello[14:17], "big")]
+    p = 2 + 32
+    p += 1 + body[p]                                    # session id
+    p += 1 + body[p]                                    # cookie
+    p += 2 + int.from_bytes(body[p:p + 2], "big")       # cipher suites
+    p += 1 + body[p]                                    # compression methods
+    pad = msg_len - len(body) - 4
+    ext = body[p + 2:] + (21).to_bytes(2, "big") + pad.to_bytes(2, "big") + bytes(pad)
+    return dtls_hello_record(hello, body[:p] + len(ext).to_bytes(2, "big") + ext, frag_len)
 
 
 def dtls_message(datagrams, msg_type, seq):

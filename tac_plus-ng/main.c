@@ -484,29 +484,42 @@ int main(int argc, char **argv, char **envp)
 }
 
 #ifdef WITH_SSL
-ssize_t update_bio(struct context *ctx)
+static int dtls_input(struct context *ctx, u_char *data, size_t len, int *renew)
+{
+    int r = dtls_rbio_write(ctx->rbio, ctx->dtls_input, ctx->dtls_pending, data, len);
+    if (!r && ctx->dtls_pending)
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "DTLS handshake of %s: a datagram of %zu bytes dropped before the cookie", ctx->peer_addr_ascii.txt, len);
+    if (r == 2 && renew)
+	*renew = 1;
+    return r;
+}
+
+// The datagrams of the peer into the read BIO of DTLS. -1: the handshake ends; else the bytes taken. *renew: a datagram
+// renews the time of a handshake that waits.
+ssize_t update_bio(struct context *ctx, int *renew)
 {
     ssize_t len = 0;
+    int r = 1;
 
     if (ctx->rbio) {
 	if (ctx->inject_buf) {
 	    while (ctx->inject_buf) {	// all datagrams that came from spawnd, in their order
 		struct inject_buffer *b = ctx->inject_buf;
 		ctx->inject_buf = b->next;
-		BIO_write(ctx->rbio, b->data, (int) b->len);
-		len += b->len;
+		if (r > -1 && (r = dtls_input(ctx, b->data, b->len, renew)) > 0)
+		    len += b->len;
 		mem_free(ctx->mem, &b);
 	    }
 	} else {
 	    char buf[8192];
-	    len = recv_udp(ctx, buf, sizeof(buf));
-	    if (len > 0)
-		BIO_write(ctx->rbio, buf, len);
+	    len = recv_udp(ctx, buf, sizeof(buf));	// -1: no datagram
+	    if (len < 0 || (len > 0 && (r = dtls_input(ctx, (u_char *) buf, (size_t) len, renew)) < 1))
+		len = 0;
 	}
 	if (len > 0)
 	    ctx->dtls_gate.in += (uint64_t) len;
     }
-    return len;
+    return r < 0 ? -1 : len;
 }
 #endif
 
@@ -542,11 +555,14 @@ static int context_end(struct context *ctx)
 
 #ifdef WITH_SSL
     if (ctx->tls) {
-	update_bio(ctx);	// recv_udp() gives the datagrams of other clients back to spawnd
+	update_bio(ctx, NULL);	// recv_udp() gives the datagrams of other clients back to spawnd
 	SSL_shutdown(ctx->tls);
 	SSL_free(ctx->tls);
 	ctx->tls = NULL;
     }
+#ifdef DTLS_PENDING
+    dtls_pending_done(&ctx->dtls_input);	// also without ctx->tls: set_dtls_bio() failed
+#endif
 #endif
 
     if (!ctx->msgid) {
@@ -1385,6 +1401,19 @@ static void crldir_lookup_error(void *arg __attribute__((unused)), const char *f
     report(NULL, LOG_ERR, ~0, "revocation check: %s: %s", file, strerror(err));
 }
 
+// A handshake that waits ends DTLS_PENDING_SECONDS from now, but not later than DTLS_PENDING_LIMIT seconds after its start
+static void dtls_pending_renew(struct context *ctx)
+{
+    long long left = (long long) (ctx->dtls_pending_since.tv_sec + DTLS_PENDING_LIMIT - io_now.tv_sec) * 1000000
+	+ ctx->dtls_pending_since.tv_usec - io_now.tv_usec;
+    if (left >= DTLS_PENDING_SECONDS * 1000000LL)
+	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+    else if (left > 0 && io_sched_peek(ctx->io, ctx) == (void *) periodics_ctx) {	// the rest of the time, not more
+	io_sched_pop(ctx->io, ctx);
+	io_sched_add(ctx->io, ctx, (void *) periodics_ctx, (time_t) (left / 1000000), (suseconds_t) (left % 1000000));
+    }
+}
+
 static void accept_control_tls(struct context *ctx, int cur)
 {
     const char *hint = "";
@@ -1399,23 +1428,30 @@ static void accept_control_tls(struct context *ctx, int cur)
     // a write that waited goes on, it is no retransmission
     int expired = ctx->udp && !waited && DTLSv1_get_timeout(ctx->tls, &tv) && !tv.tv_sec && !tv.tv_usec;
 #endif
-    ssize_t len = update_bio(ctx);
-    if (ctx->dtls_pending && len > 0)	// DTLS_PENDING_SECONDS after the last datagram
-	io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+    int renew = 0;
+    ssize_t len = update_bio(ctx, &renew);
+    if (len < 0) {
+	reject_conn(ctx, "DTLS input", __func__, __LINE__);
+	return;
+    }
+    if (ctx->dtls_pending && renew)	// DTLS_PENDING_SECONDS after a resend of the first ClientHello
+	dtls_pending_renew(ctx);
 #ifdef OPENSSL_IS_BORINGSSL
     if (expired)		// SSL_accept() sends the flight again itself
 	ctx->dtls_retransmitted = BISTATE_YES;
     else if (len > 0)
 	ctx->dtls_retransmitted = BISTATE_NO;
 #endif
+    uint64_t out = ctx->dtls_gate.out;
     int r = SSL_accept(ctx->tls);
     int sys_errno = errno;
     switch (r) {
     default:
 	switch (SSL_get_error(ctx->tls, r)) {
 	case SSL_ERROR_WANT_READ:
-	    if (ctx->dtls_pending && waited)	// the HelloRetryRequest that waited is sent: DTLS_PENDING_SECONDS after it
-		io_sched_renew_proc(ctx->io, ctx, (void *) periodics_ctx);
+	    // the first HelloRetryRequest, or one that waited, is sent: DTLS_PENDING_SECONDS after it
+	    if (ctx->dtls_pending && (waited || (!out && ctx->dtls_gate.out)))
+		dtls_pending_renew(ctx);
 	    dtls_timer_set(ctx);
 	    io_set_i(ctx->io, cur);
 	    return;
@@ -1436,6 +1472,9 @@ static void accept_control_tls(struct context *ctx, int cur)
 	return;
     case 1:
 	io_sched_del(ctx->io, ctx, (void *) dtls_timer);
+#ifdef DTLS_PENDING
+	dtls_pending_done(&ctx->dtls_input);
+#endif
 	if (ctx->dtls_pending) {	// no cookie check (dtls_pending_promote()): not a user
 	    reject_conn(ctx, "DTLS cookie", __func__, __LINE__);
 	    return;
@@ -2863,9 +2902,13 @@ int tls_lowest_version(struct context *ctx, tac_realm *r)
 // DTLS reads the datagrams that spawnd passes on from a memory BIO and writes to the socket
 static int set_dtls_bio(struct context *ctx)
 {
-    BIO *rbio = BIO_new(BIO_s_mem());
+#ifdef DTLS_PENDING
+    if (ctx->dtls_pending && !(ctx->dtls_input = dtls_pending_input_new()))
+	return 0;
+#endif
+    BIO *rbio = dtls_rbio_new();
     BIO *wbio = BIO_new_socket(ctx->sock, BIO_NOCLOSE);
-    if (!rbio || !wbio || BIO_write(rbio, ctx->inject_buf->data, (int) ctx->inject_buf->len) != (int) ctx->inject_buf->len) {
+    if (!rbio || !wbio || dtls_rbio_write(rbio, ctx->dtls_input, ctx->dtls_pending, ctx->inject_buf->data, ctx->inject_buf->len) < 1) {
 	BIO_free(rbio);
 	BIO_free(wbio);
 	return 0;
@@ -2968,6 +3011,7 @@ static void accept_control_check_tls_final(struct context *ctx)
 #ifdef DTLS_PENDING
 		if (ctx->dtls_pending) {	// the HelloRetryRequest with the cookie, then the second ClientHello: one SSL object
 		    SSL_set_options(ctx->tls, SSL_OP_COOKIE_EXCHANGE);
+		    ctx->dtls_pending_since = io_now;
 		    ctx->dtls_gate.closed = dtls_gate_closed;
 		    ctx->dtls_gate.dropped = dtls_gate_dropped;
 		    ctx->dtls_gate.arg = ctx;

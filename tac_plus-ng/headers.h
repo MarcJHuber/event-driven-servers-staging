@@ -888,6 +888,8 @@ struct context {
     struct tls_data *tls_data;
     ssize_t tls_hello_peeked;	// > 0 while the daemon waits for the rest of the first TLS record
     BIO *rbio;
+    struct dtls_pending_input *dtls_input;	// from the start of dtls_pending until SSL_accept() returns 1 (dtls_rbio_write())
+    struct timeval dtls_pending_since;	// the start of the handshake that waits, after the device lookup
     struct dtls_gate dtls_gate;	// while dtls_pending: the bytes from the peer, and those to it
     time_t dtls_cookie_at;	// DTLSv1_listen() checks the cookie with the keys of this time (dtls_hello_check())
 #endif
@@ -1192,7 +1194,7 @@ void context_lru_append(struct context *);
 void users_dec(void);
 void users_make_room(struct context *);
 
-ssize_t update_bio(struct context *);
+ssize_t update_bio(struct context *, int *);
 
 ssize_t sendto_spoof(sockaddr_union * from_addr, sockaddr_union * dest_addr, void *buf, size_t len);
 void dump_hex(u_char * data, size_t data_len, char **buf);
