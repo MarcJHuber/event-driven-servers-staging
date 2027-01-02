@@ -1,7 +1,8 @@
 #!/usr/local/sbin/tac_plus
 
 id = spawnd {
-	# Bind each listener to the management address of this host ("address" of "listen" in the spawnd manual):
+	# Bind each listener to the management address of this host ("address" of "listen" in the spawnd manual).
+	# Replace the listen line below with a line such as this one. Do the same for each other listener:
 	# listen = { address = 192.0.2.10 port = 49 }
 	listen = { port = 49 }
 	spawn = { instances min = 1 instances max = 1 }

@@ -218,6 +218,28 @@ class Samples(unittest.TestCase):
                                     "%s fails for another reason than: %s\n%s" % (name, reason, out))
 
 
+class SampleListenerExamples(unittest.TestCase):
+    """Each commented "listen" example with "address" says that it replaces the active listen line below it."""
+
+    REPLACE = "# Replace the listen line below with a line such as this one. Do the same for each other listener:"
+    EXAMPLE = re.compile(r"^\s*# (listen( =)? \{ )address = \S+ (.*)$")
+
+    def test_example_replaces_the_line_below(self):
+        names = [os.path.join(COMPONENT, n) for n in samples() if n != "sample/radius-dict.cfg"]
+        names += [os.path.join(TOP, "tac_plus", n) for n in ("sample/tac_plus.cfg", "extra/tac_plus.cfg-ads",
+                                                              "extra/tac_plus.cfg-shadow")]
+        for path in names:
+            with self.subTest(sample=os.path.relpath(path, TOP)):
+                with open(path) as f:
+                    lines = f.read().splitlines()
+                found = [i for i, line in enumerate(lines) if self.EXAMPLE.match(line)]
+                self.assertEqual(len(found), 1, path)
+                i = found[0]
+                self.assertEqual(lines[i - 1].strip(), self.REPLACE)
+                m = self.EXAMPLE.match(lines[i])
+                self.assertEqual(lines[i + 1].split("#")[0].strip(), m.group(1) + m.group(3).strip())
+
+
 class DuplicateNames(unittest.TestCase):
     """parse_error() got a str_t by value: its second word, the length, was read as the next argument."""
 
