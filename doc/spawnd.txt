@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: c16dc28c7792edc4ed758459d45038b1bb952ea8 $
+   $Id: 3b3456aa1a4334e5ff1555a5340cc43e891b1cfd $
      __________________________________________________________
 
    Table of Contents
@@ -119,6 +119,35 @@ spawnd [ -b | -f ] [ -p pidfile-name ] [ -P ] [ -d level ] configuration
    as standard error too). The retries of bind retry delay write
    no line.
 
+   For each listener that it binds, spawnd logs one line to syslog
+   with its syslog severity (default INFO), for example bind to
+   [192.0.2.10]:49 succeeded (tcp) or bind to [::]:49 succeeded
+   (tcp, all IPv6 and IPv4 addresses). spawnd logs the line after
+   the listen(2) call (after bind(2) for UDP). The line gives the
+   address and the port (for port = 0, the port that the system
+   gave). In the last parentheses, it gives the protocol (tcp,
+   udp, sctp or unix), the addresses that a wildcard address takes
+   (IPV6_V6ONLY of the socket decides if :: also takes IPv4) and,
+   if the listener has them, tls (dtls for UDP), the vrf and the
+   realm. The realm is always last, because its name can hold a
+   comma or a parenthesis. For example bind to [192.0.2.10]:2083
+   succeeded (udp, dtls, realm radsec). If spawnd cannot read the
+   port that port = 0 got, the line has unknown for the port. If
+   it cannot read IPV6_V6ONLY, a :: line has all IPv6 addresses
+   and maybe IPv4. For a listener that the new image takes over
+   after a SIGHUP, the line has (kept across restart) after
+   succeeded. For the socket from inetd, it has (via inetd), for
+   example bind to [192.0.2.10]:49 succeeded (via inetd) (tcp). If
+   the system does not tell the protocol of that socket, the line
+   has stream. spawnd logs the line once for each bind, not for
+   each server process. A listener that spawnd binds again (with
+   bind retry delay, after an error on the listener, or with
+   overload = reset) gets a new line. In the foreground, spawnd
+   also writes these lines to standard error at its start and in
+   the new image after a SIGHUP, but not when it runs from inetd.
+   A control character in the line (for example a line feed in a
+   realm or in a path) becomes ?.
+
    The -p pidfile-name option is equivalent to the pidfile =
    pidfile-name configuration directive.
 
@@ -200,7 +229,22 @@ acl accept ::1
             the correct Server Status response.
           + address = IPAddress
             This is optional; by default the daemon listens on all
-            available IP addresses, both v4 and v6.
+            available IP addresses, both v4 and v6. If the system
+            sets IPV6_V6ONLY by default (Linux with
+            net.ipv6.bindv6only = 1, OpenBSD), a listener without
+            an address takes IPv6 connections only. The log line
+            of the bind tells which addresses it takes. At its
+            first bind, a listener without an address also logs a
+            warning (syslog severity WARNING), for example
+            listener [::]:49 (tcp) has no address and takes
+            connections on all IPv6 and IPv4 addresses; set
+            "address" to the management address. In the foreground
+            (not from inetd), the warning of a bind at the start
+            or in the new image after a SIGHUP also goes to
+            standard error. To keep a listener on all addresses
+            without the warning, set the wildcard address of its
+            bind line explicitly, for example address = ::.
+            address = 0.0.0.0 takes IPv4 connections only.
             Set the address of the management network of the host,
             so that the daemon does not take connections on its
             other addresses.

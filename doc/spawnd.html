@@ -14,7 +14,7 @@
 <div class="TITLEPAGE">
 <h1 class="title"><a name="AEN2" id="AEN2">spawnd</a></h1>
 <h3 class="author"><a name="AEN4" id="AEN4">Marc Huber</a></h3>
-<span class="releaseinfo">$Id: c16dc28c7792edc4ed758459d45038b1bb952ea8 $<br></span>
+<span class="releaseinfo">$Id: 3b3456aa1a4334e5ff1555a5340cc43e891b1cfd $<br></span>
 <hr></div>
 <div class="TOC">
 <dl>
@@ -31,39 +31,39 @@
 <dt>2.1. <a class="lk" href="#AEN25">Command line syntax</a></dt>
 </dl>
 </dd>
-<dt>3. <a class="lk" href="#AEN80">Configuration file syntax</a></dt>
+<dt>3. <a class="lk" href="#AEN118">Configuration file syntax</a></dt>
 <dd>
 <dl>
-<dt>3.1. <a class="lk" href="#AEN545">Railroad Diagrams</a></dt>
+<dt>3.1. <a class="lk" href="#AEN589">Railroad Diagrams</a></dt>
 </dl>
 </dd>
-<dt>4. <a class="lk" href="#AEN604">Signals</a></dt>
-<dt>5. <a class="lk" href="#AEN616">Load balancing algorithm</a></dt>
-<dt>6. <a class="lk" href="#AEN631">Event mechanism selection</a></dt>
-<dt>7. <a class="lk" href="#AEN657">Sample configuration</a></dt>
-<dt>8. <a class="lk" href="#AEN661">Startup examples</a></dt>
+<dt>4. <a class="lk" href="#AEN648">Signals</a></dt>
+<dt>5. <a class="lk" href="#AEN660">Load balancing algorithm</a></dt>
+<dt>6. <a class="lk" href="#AEN675">Event mechanism selection</a></dt>
+<dt>7. <a class="lk" href="#AEN701">Sample configuration</a></dt>
+<dt>8. <a class="lk" href="#AEN705">Startup examples</a></dt>
 <dd>
 <dl>
-<dt>8.1. <a class="lk" href="#AEN673">Manual startup</a></dt>
-<dt>8.2. <a class="lk" href="#AEN686">Startup on demand</a></dt>
+<dt>8.1. <a class="lk" href="#AEN717">Manual startup</a></dt>
+<dt>8.2. <a class="lk" href="#AEN730">Startup on demand</a></dt>
 <dd>
 <dl>
-<dt>8.2.1. <a class="lk" href="#AEN693">inetd</a></dt>
-<dt>8.2.2. <a class="lk" href="#AEN701">xinetd</a></dt>
-<dt>8.2.3. <a class="lk" href="#AEN709">launchd</a></dt>
+<dt>8.2.1. <a class="lk" href="#AEN737">inetd</a></dt>
+<dt>8.2.2. <a class="lk" href="#AEN745">xinetd</a></dt>
+<dt>8.2.3. <a class="lk" href="#AEN753">launchd</a></dt>
 </dl>
 </dd>
-<dt>8.3. <a class="lk" href="#AEN721">Startup at system boot</a></dt>
+<dt>8.3. <a class="lk" href="#AEN765">Startup at system boot</a></dt>
 <dd>
 <dl>
-<dt>8.3.1. <a class="lk" href="#AEN724">Init scripts</a></dt>
-<dt>8.3.2. <a class="lk" href="#AEN765">launchd</a></dt>
-<dt>8.3.3. <a class="lk" href="#AEN779">systemd</a></dt>
+<dt>8.3.1. <a class="lk" href="#AEN768">Init scripts</a></dt>
+<dt>8.3.2. <a class="lk" href="#AEN809">launchd</a></dt>
+<dt>8.3.3. <a class="lk" href="#AEN823">systemd</a></dt>
 </dl>
 </dd>
 </dl>
 </dd>
-<dt>9. <a class="lk" href="#AEN797">Copyrights and Acknowledgements</a></dt>
+<dt>9. <a class="lk" href="#AEN841">Copyrights and Acknowledgements</a></dt>
 </dl>
 </div>
 <div class="section">
@@ -91,6 +91,7 @@
 <p>At its start, <span class="bold"><b class="emphasis">spawnd</b></span> exits with status 75 (EX_TEMPFAIL) if it cannot bind a listener that has no <tt class="literal">bind retry delay</tt>. This applies to a failed <tt class="literal">bind</tt>(2) or <tt class="literal">listen</tt>(2) call and to a VRF that <span class="bold"><b class="emphasis">spawnd</b></span> cannot set. <span class="bold"><b class="emphasis">spawnd</b></span> exits before it starts a server process. A listener with a <tt class="literal">bind retry delay</tt> does not cause an exit: <span class="bold"><b class="emphasis">spawnd</b></span> starts and tries the listener again. To start without a listener whose address can be missing at start, give that listener a <tt class="literal">bind retry delay</tt>. In the background, <span class="bold"><b class="emphasis">spawnd</b></span> binds its listeners after it forks, so the exit status does not get to the command that started it. Syslog gets the error.</p>
 <p>After a SIGHUP, the new image does not exit for a listener that it cannot bind. It keeps the listeners of the old image and runs on without the new listener. If the listener has a <tt class="literal">bind retry delay</tt>, the new image tries it again. If the new image has listeners, but none is bound and none has a <tt class="literal">bind retry delay</tt>, it exits with status 75.</p>
 <p>In the foreground, <span class="bold"><b class="emphasis">spawnd</b></span> writes a line to standard error for each listener whose <tt class="literal">bind</tt>(2) or <tt class="literal">listen</tt>(2) call fails at its start, for example <tt class="literal">bind to [127.0.0.1]:49 failed: Address already in use</tt> or <tt class="literal">listen on [127.0.0.1]:49 failed: Address already in use</tt>. At the first start, before it exits, it also writes <tt class="literal">listener [127.0.0.1]:49 is not bound and has no "bind retry delay". Exiting.</tt> The new image after a SIGHUP writes the failed calls too. <span class="bold"><b class="emphasis">spawnd</b></span> does not write these lines in the background or when it runs from inetd (inetd gives the listener as standard error too). The retries of <tt class="literal">bind retry delay</tt> write no line.</p>
+<p>For each listener that it binds, <span class="bold"><b class="emphasis">spawnd</b></span> logs one line to syslog with its <tt class="literal">syslog severity</tt> (default <tt class="literal">INFO</tt>), for example <tt class="literal">bind to [192.0.2.10]:49 succeeded (tcp)</tt> or <tt class="literal">bind to [::]:49 succeeded (tcp, all IPv6 and IPv4 addresses)</tt>. <span class="bold"><b class="emphasis">spawnd</b></span> logs the line after the <tt class="literal">listen</tt>(2) call (after <tt class="literal">bind</tt>(2) for UDP). The line gives the address and the port (for <tt class="literal">port = 0</tt>, the port that the system gave). In the last parentheses, it gives the protocol (<tt class="literal">tcp</tt>, <tt class="literal">udp</tt>, <tt class="literal">sctp</tt> or <tt class="literal">unix</tt>), the addresses that a wildcard address takes (<tt class="literal">IPV6_V6ONLY</tt> of the socket decides if <tt class="literal">::</tt> also takes IPv4) and, if the listener has them, <tt class="literal">tls</tt> (<tt class="literal">dtls</tt> for UDP), the <tt class="literal">vrf</tt> and the <tt class="literal">realm</tt>. The realm is always last, because its name can hold a comma or a parenthesis. For example <tt class="literal">bind to [192.0.2.10]:2083 succeeded (udp, dtls, realm radsec)</tt>. If <span class="bold"><b class="emphasis">spawnd</b></span> cannot read the port that <tt class="literal">port = 0</tt> got, the line has <tt class="literal">unknown</tt> for the port. If it cannot read <tt class="literal">IPV6_V6ONLY</tt>, a <tt class="literal">::</tt> line has <tt class="literal">all IPv6 addresses and maybe IPv4</tt>. For a listener that the new image takes over after a SIGHUP, the line has <tt class="literal">(kept across restart)</tt> after <tt class="literal">succeeded</tt>. For the socket from inetd, it has <tt class="literal">(via inetd)</tt>, for example <tt class="literal">bind to [192.0.2.10]:49 succeeded (via inetd) (tcp)</tt>. If the system does not tell the protocol of that socket, the line has <tt class="literal">stream</tt>. <span class="bold"><b class="emphasis">spawnd</b></span> logs the line once for each bind, not for each server process. A listener that <span class="bold"><b class="emphasis">spawnd</b></span> binds again (with <tt class="literal">bind retry delay</tt>, after an error on the listener, or with <tt class="literal">overload = reset</tt>) gets a new line. In the foreground, <span class="bold"><b class="emphasis">spawnd</b></span> also writes these lines to standard error at its start and in the new image after a SIGHUP, but not when it runs from inetd. A control character in the line (for example a line feed in a realm or in a path) becomes <tt class="literal">?</tt>.</p>
 <p>The <tt class="literal">-p</tt> <span class="emphasis"><i class="emphasis">pidfile-name</i></span> option is equivalent to the <tt class="literal">pidfile =</tt> <span class="emphasis"><i class="emphasis">pidfile-name</i></span> configuration directive.</p>
 <p>The <tt class="literal">-P</tt> option enables <span class="emphasis"><i class="emphasis">config parse mode</i></span>. Keep this one in mind; it is imperative that the configuration file supplied is syntactically correct, as the daemon won't start if there are any parsing errors at start-up.</p>
 <p>The <tt class="literal">-d</tt> switch enables debugging. You most likely don't want to use this. Read the source if you need to.</p>
@@ -98,7 +99,7 @@
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN80" id="AEN80">3. Configuration file syntax</a></h2>
+<h2 class="section"><a name="AEN118" id="AEN118">3. Configuration file syntax</a></h2>
 <p>A typical <span class="bold"><b class="emphasis">spawnd</b></span> configuration file consists of multiple <tt class="literal">id</tt> sections: one for <span class="bold"><b class="emphasis">spawnd</b></span> itself, and one for the spawned server process (e.g. <span class="bold"><b class="emphasis">tac_plus</b></span> or <span class="bold"><b class="emphasis">ftpd</b></span>. The actual configuration section used is, by default, the one named after the program evaluating the configuration file. However, a different section may be selected by specifying an <tt class="literal">id</tt> parameter via command line or <span class="bold"><b class="emphasis">spawnd</b></span> directive.</p>
 <div class="mediaobject">
 <p><img alt="" src="railroad/spawnd/Config.svg"></p>
@@ -144,7 +145,7 @@ acl accept ::1</pre></li>
 </li>
 <li>
 <p><tt class="literal">address =</tt> <span class="emphasis"><i class="emphasis">IPAddress</i></span></p>
-<p>This is optional; by default the daemon listens on all available IP addresses, both v4 and v6.</p>
+<p>This is optional; by default the daemon listens on all available IP addresses, both v4 and v6. If the system sets <tt class="literal">IPV6_V6ONLY</tt> by default (Linux with <tt class="literal">net.ipv6.bindv6only = 1</tt>, OpenBSD), a listener without an address takes IPv6 connections only. The log line of the bind tells which addresses it takes. At its first bind, a listener without an address also logs a warning (syslog severity <tt class="literal">WARNING</tt>), for example <tt class="literal">listener [::]:49 (tcp) has no address and takes connections on all IPv6 and IPv4 addresses; set "address" to the management address</tt>. In the foreground (not from inetd), the warning of a bind at the start or in the new image after a SIGHUP also goes to standard error. To keep a listener on all addresses without the warning, set the wildcard address of its bind line explicitly, for example <tt class="literal">address = ::</tt>. <tt class="literal">address = 0.0.0.0</tt> takes IPv4 connections only.</p>
 <p>Set the address of the management network of the host, so that the daemon does not take connections on its other addresses.</p>
 </li>
 <li>
@@ -381,7 +382,7 @@ syslog severity = INFO</pre></li>
 </ul>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN545" id="AEN545">3.1. Railroad Diagrams</a></h3>
+<h3 class="section"><a name="AEN589" id="AEN589">3.1. Railroad Diagrams</a></h3>
 <div class="mediaobject">
 <p><img alt="" src="railroad/spawnd/SpawndConfig.svg"></p>
 <div class="caption">
@@ -434,21 +435,21 @@ syslog severity = INFO</pre></li>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN604" id="AEN604">4. Signals</a></h2>
+<h2 class="section"><a name="AEN648" id="AEN648">4. Signals</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> will terminate upon receiving a SIGTERM or SIGINT signal. SIGHUP will cause <span class="bold"><b class="emphasis">spawnd</b></span> to restart itself from scratch. Listening sockets that the new configuration still has are kept open across the restart, so clients are neither refused nor reset during a reload.</p>
 <p>When <span class="bold"><b class="emphasis">spawnd</b></span> finds that a worker ended with exit code 78 (a configuration error), and no worker has told <span class="bold"><b class="emphasis">spawnd</b></span> yet that it read the configuration, <span class="bold"><b class="emphasis">spawnd</b></span> also ends with exit code 78. After a SIGHUP, only the workers that <span class="bold"><b class="emphasis">spawnd</b></span> started after the restart count: a worker from before the restart that ends with exit code 78 does not stop <span class="bold"><b class="emphasis">spawnd</b></span>.</p>
 <p>The daemon is only checking for signals every couple of seconds, so actions aren't necessarily immediate.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN616" id="AEN616">5. Load balancing algorithm</a></h2>
+<h2 class="section"><a name="AEN660" id="AEN660">5. Load balancing algorithm</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> allows configuration of upper and lower limits for users and processes. The distribution algorithm will try to assign new connections to one of the running servers with less than <span class="emphasis"><i class="emphasis">users_min</i></span> connections. If all servers already have at least <span class="emphasis"><i class="emphasis">users_min</i></span> active connections and the total number of servers doesn't exceed <span class="emphasis"><i class="emphasis">servers_max</i></span>, an additional server process is started, and the connection is assigned to that process. If no more processes may be started, the connection is assigned to the server process with less than <span class="emphasis"><i class="emphasis">users_max</i></span> users, which serves the lowest number of connections. Otherwise, the connection will stall until an existing connection terminates.</p>
 <p>A server process that retires (for example at its retire limit, at its retire timeout, or at <tt class="literal">SIGHUP</tt>) tells <span class="bold"><b class="emphasis">spawnd</b></span>. <span class="bold"><b class="emphasis">spawnd</b></span> then removes it from the distribution and does not count its connections. The process continues to serve these connections. When this takes the number of users below the limit, the stalled connections continue.</p>
 <p>If the <span class="emphasis"><i class="emphasis">sticky</i></span> feature is enabled, <span class="bold"><b class="emphasis">spawnd</b></span> will try to assign connections to server processes based on the remote IP address of the peer. Please not that this will not work in combination with HAProxy.</p>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN631" id="AEN631">6. Event mechanism selection</a></h2>
+<h2 class="section"><a name="AEN675" id="AEN675">6. Event mechanism selection</a></h2>
 <p>Several level-triggered event mechanisms are supported. By default, the one best suited for your operating system will be used. However, you may use the environment variable <tt class="literal">IO_POLL_MECHANISM</tt> to select a specific one.</p>
 <p>The following event mechanisms are supported (in order of preference):</p>
 <ul>
@@ -475,7 +476,7 @@ syslog severity = INFO</pre></li>
 <pre class="screen">setenv IO_POLL_MECHANISM = 4</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN657" id="AEN657">7. Sample configuration</a></h2>
+<h2 class="section"><a name="AEN701" id="AEN701">7. Sample configuration</a></h2>
 <pre class="screen">id = spawnd {
     listen { port 21 }
     listen { address = ::0 port = 2121 tls }
@@ -492,12 +493,12 @@ syslog severity = INFO</pre></li>
 }</pre></div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN661" id="AEN661">8. Startup examples</a></h2>
+<h2 class="section"><a name="AEN705" id="AEN705">8. Startup examples</a></h2>
 <p><span class="bold"><b class="emphasis">spawnd</b></span> (either standalone, or utilized via the <tt class="literal">MAVIS</tt> library, which is what <span class="bold"><b class="emphasis">ftpd</b></span>, <span class="bold"><b class="emphasis">tac_plus</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> do) is a long-running process. It may be started either manually, on demand, or at system boot time.</p>
 <p>The examples in this section focus on <span class="bold"><b class="emphasis">tac_plus</b></span>, but are easily adaptable to the <span class="bold"><b class="emphasis">ftpd</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> daemons.</p>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN673" id="AEN673">8.1. Manual startup</a></h3>
+<h3 class="section"><a name="AEN717" id="AEN717">8.1. Manual startup</a></h3>
 <p>Starting a daemon manually is fine for testing, but, generally, undesireable for production. A configuration file that specifies at least a port the daemon should listen to is required:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -515,7 +516,7 @@ id = tac_plus {
 <pre class="screen"># /usr/local/sbin/tac/plus -b /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN686" id="AEN686">8.2. Startup on demand</a></h3>
+<h3 class="section"><a name="AEN730" id="AEN730">8.2. Startup on demand</a></h3>
 <p>The daemon may be started on demand by <tt class="literal">inetd</tt>(8) or compatible applications. The configuration file should <span class="bold"><b class="emphasis">not</b></span> specify a port to bind to, as <tt class="literal">inetd</tt> will pass an already bound socket to the daemon:</p>
 <pre class="screen">id = spawnd {
     listen {
@@ -526,12 +527,12 @@ id = tac_plus {
 }</pre>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN693" id="AEN693">8.2.1. inetd</a></h4>
+<h4 class="section"><a name="AEN737" id="AEN737">8.2.1. inetd</a></h4>
 <p>For stock <tt class="literal">inetd</tt>, adding the following line to <tt class="literal">/etc/inetd.conf</tt> and sending a <tt class="literal">HUP</tt> to <tt class="literal">inetd</tt> will activate the daemon:</p>
 <pre class="screen">tacacs  stream  tcp  wait root /usr/local/sbin/tac_plus /usr/local/sbin/tac_plus /usr/local/etc/tac_plus.cfg</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN701" id="AEN701">8.2.2. xinetd</a></h4>
+<h4 class="section"><a name="AEN745" id="AEN745">8.2.2. xinetd</a></h4>
 <p>The equivalent <tt class="literal">xinetd</tt>(8) configuration:</p>
 <pre class="screen">service tacacs
 {
@@ -548,7 +549,7 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN709" id="AEN709">8.2.3. launchd</a></h4>
+<h4 class="section"><a name="AEN753" id="AEN753">8.2.3. launchd</a></h4>
 <p>Mac OS X comes with <tt class="literal">launchd</tt>(8), and here's a suitable <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt>:</p>
 <pre class="screen">&lt;xml version="1.0" encoding="UTF-8"?&gt;
 &lt;DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -584,18 +585,18 @@ id = tac_plus {
 </div>
 <div class="section">
 <hr>
-<h3 class="section"><a name="AEN721" id="AEN721">8.3. Startup at system boot</a></h3>
+<h3 class="section"><a name="AEN765" id="AEN765">8.3. Startup at system boot</a></h3>
 <p>The daemons may be started at system boot time. Alas, that's very specific to your system. You should definitely know what you're doing, or you may render your system unbootable.</p>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN724" id="AEN724">8.3.1. Init scripts</a></h4>
+<h4 class="section"><a name="AEN768" id="AEN768">8.3.1. Init scripts</a></h4>
 <p>The distribution comes with a couple of System V style init scripts, e.g. <tt class="literal">tac_plus/extra/etc_init.d_tac_plus</tt>. Copy this script with mode 0755 to a location appropriate to your system (e.g. <tt class="literal">/etc/init.d/tac_plus</tt> and create the relevant symbolic or hardlinks. See your systems documentation for details.</p>
 <p>The init scripts set the core file limit to 0 (<tt class="literal">ulimit -c</tt>), because core files can hold keys and passwords. The variable <tt class="literal">CORELIMIT</tt> sets the value: <tt class="literal">0</tt> or <tt class="literal">unlimited</tt>. For other values, the script stops with an error. If you set <tt class="literal">coredump directory</tt>, set <tt class="literal">CORELIMIT=unlimited</tt> in the file that the script reads at the start (for example <tt class="literal">/etc/default/tacplus-tac_plus</tt>). A new value applies at the next <tt class="literal">start</tt> of the script: it sets the limit, checks the configuration, and then stops the running daemon and starts it again. <tt class="literal">restart</tt> and <tt class="literal">reload</tt> only send <tt class="literal">SIGHUP</tt>, and the daemon keeps its limit.</p>
 <p>If the init scripts run as root and the <tt class="literal">setpriv</tt> program of util-linux is available, the init scripts of <span class="bold"><b class="emphasis">tac_plus-ng</b></span> and <span class="bold"><b class="emphasis">tac_plus</b></span> run the configuration check and the daemon with <tt class="literal">setpriv --bounding-set</tt> at <tt class="literal">start</tt>. Then the daemon keeps only the capabilities in the variable <tt class="literal">CAPS</tt>: by default <tt class="literal">net_bind_service,setuid,setgid,net_raw,dac_override,chown,audit_write</tt> (the <span class="bold"><b class="emphasis">tac_plus-ng</b></span> documentation, "Running with fewer privileges", tells why). Set <tt class="literal">CAPS</tt> in the file that the script reads at the start, as a list with commas, or set <tt class="literal">CAPS=all</tt> to start the daemon without this limit. For other values, and for a name that <tt class="literal">setpriv</tt> does not know, the script stops with an error before it stops a running daemon. Root without <tt class="literal">CAP_SETPCAP</tt> (for example in a container) cannot limit the capabilities: then the script also stops with an error, and you must set <tt class="literal">CAPS=all</tt>. With <tt class="literal">userid</tt> or <tt class="literal">groupid</tt>, keep <tt class="literal">setuid</tt> and <tt class="literal">setgid</tt> in <tt class="literal">CAPS</tt>: the configuration check does not change the user, so it cannot find this error. The <tt class="literal">setpriv</tt> program of BusyBox cannot set the capabilities: without the <tt class="literal">setpriv</tt> program of util-linux, the script starts the daemon without this limit. The init scripts of <span class="bold"><b class="emphasis">ftpd</b></span> and <span class="bold"><b class="emphasis">tcprelay</b></span> have <tt class="literal">CAPS=all</tt>.</p>
 </div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN765" id="AEN765">8.3.2. launchd</a></h4>
+<h4 class="section"><a name="AEN809" id="AEN809">8.3.2. launchd</a></h4>
 <p>On MacOS, create a file <tt class="literal">/Library/LaunchDaemons/de.pro-bono-publico.tac_plus.plist</tt> that consists of:</p>
 <pre class="screen">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
 &lt;!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
@@ -626,7 +627,7 @@ id = tac_plus {
 <pre class="screen"># sudo kill -HUP `cat /var/run/tac_plus.pid`</pre></div>
 <div class="section">
 <hr>
-<h4 class="section"><a name="AEN779" id="AEN779">8.3.3. systemd</a></h4>
+<h4 class="section"><a name="AEN823" id="AEN823">8.3.3. systemd</a></h4>
 <p>For <tt class="literal">systemd</tt> you'll have to create an appropriate <span class="emphasis"><i class="emphasis">configuration unit</i></span>. Copy</p>
 <pre class="screen">[Unit]
 Description=TACACS+ Service
@@ -651,7 +652,7 @@ WantedBy=multi-user.target</pre>
 </div>
 <div class="section">
 <hr>
-<h2 class="section"><a name="AEN797" id="AEN797">9. Copyrights and Acknowledgements</a></h2>
+<h2 class="section"><a name="AEN841" id="AEN841">9. Copyrights and Acknowledgements</a></h2>
 <p>Please see the source for copyright and licensing information of individual files.</p>
 <ul>
 <li>
@@ -673,7 +674,7 @@ WantedBy=multi-user.target</pre>
 </li>
 <li>
 <p>The end-user documentation included with the redistribution, if any, must include the following acknowledgment:</p>
-<a name="AEN820" id="AEN820"></a>
+<a name="AEN864" id="AEN864"></a>
 <blockquote class="BLOCKQUOTE">
 <p>This product includes software developed by Marc Huber (<code class="email">&lt;<a class="lk" href="mailto:Marc.Huber@web.de">Marc.Huber@web.de</a>&gt;</code>).</p>
 </blockquote>
