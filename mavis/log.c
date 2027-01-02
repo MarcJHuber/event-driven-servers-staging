@@ -48,6 +48,20 @@ void logmsg(char *format, ...)
 	free(tmpbuf);
 }
 
+// LOG_WARNING, not the "syslog severity" of logmsg()
+void logwarn(char *format, ...)
+{
+    va_list ap;
+    char buf[1024], *tmpbuf;
+
+    va_start(ap, format);
+    vsnprintf_buf(&tmpbuf, buf, sizeof(buf), format, ap);
+    va_end(ap);
+    syslog(LOG_WARNING | common_data.syslog_facility, "%s", tmpbuf);
+    if (tmpbuf != buf)
+	free(tmpbuf);
+}
+
 void logerr(char *format, ...)
 {
     int e = errno;

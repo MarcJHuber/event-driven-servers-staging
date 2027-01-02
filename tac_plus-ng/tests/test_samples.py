@@ -423,8 +423,8 @@ class DemoPamSample(DaemonTestCase):
 
     KEY = "demo-key"
     TEMPLATE = sample.template("sample/tac_plus-ng-demo-pam.cfg", [
-        ("single process = yes   # not suitable for production\n"
-         "\tlisten { port = 4949 aaa.protocol = tacacs.tcp } # standard port would be 49", LISTENER_TACACS),
+        ("single process = yes   # not suitable for production\n", ""),
+        ("listen { port = 4949 aaa.protocol = tacacs.tcp } # standard port would be 49", LISTENER_TACACS),
         ("exec = /usr/local/sbin/pammavis pammavis -s sshd", "\n".join(STUB_EXEC))])
 
     def setUp(self):
@@ -1052,7 +1052,7 @@ class FingerprintSample(TlsSampleCase):
         with open(fingerprint, "w") as f:
             f.write(":".join("%02X" % b for b in digest) + "\n")
         return sample.template("sample/tls-fingerprint-demo/tac_plus-ng-fingerprint.cfg", [
-            ("single process = yes\n\tlisten { port = 4950 tls = yes aaa.protocol = tacacs.tls }", LISTENER),
+            ("single process = yes\n", ""), ("listen { port = 4950 tls = yes aaa.protocol = tacacs.tls }", LISTENER),
             ("tls cert-file = $CONFDIR/server.selfsigned.crt", 'tls cert-file = "%s"' % cls.server[0]),
             ("tls key-file = $CONFDIR/server.selfsigned.key", 'tls key-file = "%s"' % cls.server[1]),
             ("include $CONFDIR/client.selfsigned.fingerprint", 'include "%s"' % fingerprint),

@@ -16,4 +16,5 @@
 void logopen(void);
 void logmsg(char *, ...) __attribute__((format(printf, 1, 2)));
 void logerr(char *, ...) __attribute__((format(printf, 1, 2)));
+void logwarn(char *, ...) __attribute__((format(printf, 1, 2)));
 #endif				/* __LOG_H__ */

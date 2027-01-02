@@ -444,6 +444,7 @@ static void parse_listen(struct sym *sym)
     if (ctx->overload_backlog > ctx->listen_backlog)
 	ctx->overload_backlog = ctx->listen_backlog;
     parse(sym, S_closebra);
+    ctx->warn_no_address = !address;
     if (!common_data.parse_only && su_addrinfo(address ? address : inet_wildcard(), port, SOCK_STREAM, PF_UNSPEC, 0, ctx, spawnd_note_listener))
 	logerr("FATAL: \"bind to %s:%s\" failed", address ? address : "(NULL)", port ? port : "(NULL)");
     Xfree(&address);

@@ -1,6 +1,9 @@
 #!/usr/local/sbin/tac_plus-ng
 
 id = spawnd {
+	# Bind each listener to the management address of this host, see "Running with fewer privileges" in the manual.
+	# Replace the listen line below with a line such as this one. Do the same for each other listener:
+	# listen = { address = 192.0.2.10 port = 49 aaa.protocol = tacacs.tcp }
 	listen = { port = 49 aaa.protocol = tacacs.tcp }
 	spawn = { instances min = 1 instances max = 1 }
 	background = no
@@ -18,6 +21,7 @@ id = tac_plus-ng {
 	login backend = mavis chpass
 
 	host world {
+		# Narrow this range to the networks of the devices, for example 192.0.2.0/24 and 2001:db8::/48.
 		address = ::/0
 		welcome banner = "Welcome\n\n"
 		enable 15 = clear secret

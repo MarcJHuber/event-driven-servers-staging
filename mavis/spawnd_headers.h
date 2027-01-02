@@ -96,6 +96,7 @@ struct spawnd_context {
     u_int dying:1;		/* server only */
     u_int logged_retry:1;	/* server only */
     u_int inherited:1;		/* listener only, kept across SIGHUP */
+    u_int warn_no_address:1;	/* listener only, no "address": warn at its first bind */
     uint32_t sd_flags;
     u_int tls_versions;
     u_int dtls_versions;

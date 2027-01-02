@@ -7681,8 +7681,7 @@ class EapSample(DaemonTestCase):
                  "\tlisten { port = 1813 protocol = UDP aaa.protocol = radius.udp flag = accounting }\n",
                  "\tlisten { address = $address port = $port }\n$spawnd"),
                 ("include = $CONFDIR/radius-dict.cfg", 'include = "%s"' % DICTIONARY),
-                ("\tdevice world {\n\t\taddress = ::/0\n\t\tradius.key = demo",
-                 "\tdevice world {\n\t\taddress = ::/0\n\t\tkey = tactest\n\t\tradius.key = demo"),
+                ("\t\taddress = ::/0\n\t\tradius.key = demo", "\t\taddress = ::/0\n\t\tkey = tactest\n\t\tradius.key = demo"),
             ] + cls.democa_edits())
             super().setUpClass()
         except Exception:
