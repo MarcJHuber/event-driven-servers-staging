@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: b6b7b7860b714c1dd0e90f95d3519a8a245de87a $
+   $Id: a5ec709bfed511450ac11e0a80ced58f46bf89b8 $
      __________________________________________________________
 
    Table of Contents
@@ -2186,11 +2186,15 @@ mavis format custom_0 = "${server.address} ${server.port}"
        max, also when the total number of users is below the
        limit. The client then gets DTLS 1.3. This needs OpenSSL
        4.1 or later.
-     * A handshake that waits ends about 5 seconds after the last
-       datagram with data from the client or after the
-       HelloRetryRequest (one HelloRetryRequest round trip and two
-       resends of the ClientHello), and the worker closes its
-       socket. In a worker that does not retire, this time does
+     * A handshake that waits ends about 5 seconds after the first
+       ClientHello or the last resend of it from the client, or
+       after the HelloRetryRequest (one HelloRetryRequest round
+       trip and two resends of the ClientHello), and the worker
+       closes its socket. Other datagrams from the client do not
+       change this time, so the ClientHello with the cookie must
+       come within it. The handshake also ends at the latest 30
+       seconds after its start, also when the client keeps
+       sending. In a worker that does not retire, these times do
        not run during the device lookup through MAVIS. Only the
        time limits of the MAVIS module apply to the lookup, as for
        other new connections, and a full table ends the oldest
@@ -2198,7 +2202,37 @@ mavis format custom_0 = "${server.address} ${server.port}"
        that wait, and at most a quarter of its file descriptors.
        Before the cookie, the worker sends no more bytes to the
        address of the client than it got from there. A datagram
-       above that is not sent, as if it were lost.
+       above that is not sent, as if it were lost. Before the
+       cookie, a handshake that waits takes only a datagram in
+       which each record is a DTLS 1.2 record of epoch 0 with
+       fragments of a ClientHello of message sequence 0 or 1 (RFC
+       6347 4.2.1, RFC 9147 5.1). The first ClientHello can have
+       at most 16384 bytes, and the second ClientHello at most
+       18432 bytes (it adds the cookie, and can have a key share
+       of another group). A fragment from offset 0 must hold at
+       least the version of the ClientHello (2 bytes), and the
+       whole cookie if its length is in the fragment. All
+       fragments of the first ClientHello must declare the message
+       length of its first fragment. After the worker gave the
+       second ClientHello to OpenSSL, all fragments of the second
+       ClientHello must declare its length. At most 66 records
+       that the worker wrote can wait for OpenSSL. The worker
+       drops each other datagram from the client, and the debug
+       flag PACKET logs it. A dropped datagram does not change the
+       number of bytes that the worker can send. OpenSSL does not
+       read the records of the client before the cookie: the
+       worker writes each fragment again in records of at most 512
+       bytes, the smallest record limit (RFC 6066 4). It gives the
+       ClientHello with the cookie to OpenSSL only when it has all
+       of it. A first ClientHello that the worker would drop does
+       not wait. A ClientHello that is not in fragments and offers
+       DTLS 1.2 too gets the HelloVerifyRequest of DTLS 1.2 from a
+       listener with DTLS 1.2. Other ones (a first fragment, a
+       ClientHello of DTLS 1.3 only) get no reply and no context,
+       and they end no handshake that waits. After the cookie and
+       until the handshake is complete, the worker drops a
+       datagram with only ClientHello fragments: OpenSSL does not
+       need it then.
      * When the table of a worker is full, a new ClientHello that
        offers DTLS 1.2 too gets the HelloVerifyRequest of DTLS 1.2
        from a listener with DTLS 1.2, and the client continues
