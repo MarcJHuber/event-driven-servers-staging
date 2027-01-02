@@ -2,7 +2,7 @@ spawnd
 
 Marc Huber
 
-   $Id: f08b620c2f698a4d654fb6f19ef8b8df2a6e5a2d $
+   $Id: c16dc28c7792edc4ed758459d45038b1bb952ea8 $
      __________________________________________________________
 
    Table of Contents
@@ -206,6 +206,39 @@ acl accept ::1
             other addresses.
           + protocol = ( TCP | UDP | SCTP )
             Default protocol is TCP.
+            On Linux, a UDP listener and the reply sockets of its
+            clients share the port with SO_REUSEADDR. For each new
+            client, spawnd binds a socket to the local address of
+            the datagram and the port of the listener, connects it
+            to the client and gives it to a worker. Linux does not
+            check the user of a socket that binds a port with
+            SO_REUSEADDR. Thus, on a host with other local users,
+            a socket of another user can bind the same UDP port.
+            That socket can then receive the datagrams of each
+            client that has no reply socket, and these clients get
+            no reply. The datagrams of a client that has a reply
+            socket still go to that socket.
+            On such a host, do one of these:
+               o Set the sysctl
+                 net.ipv4.ip_unprivileged_port_start to a value
+                 above the highest port of the RADIUS/UDP and
+                 RADIUS/DTLS listeners, for example 2084 for the
+                 ports 1812, 1813 and 2083. The setting is for one
+                 network namespace: set it in the network
+                 namespace of spawnd. There, each program then
+                 needs root or the capability CAP_NET_BIND_SERVICE
+                 to bind an IPv4 or IPv6 port below the value. The
+                 default value is 1024. The value must not be
+                 above the first port of
+                 net.ipv4.ip_local_port_range. spawnd binds a
+                 reply socket to the port of the listener for each
+                 new client. Thus spawnd needs root or the
+                 capability while it runs, not only at the start.
+                 For the network namespace of the host, put the
+                 value in a file in /etc/sysctl.d to keep it after
+                 a restart.
+               o Run spawnd in a network namespace of its own,
+                 with no processes of other users in it.
           + bind retry delay = Seconds
             On bind(2) failure, wait the specified number of
             Seconds, then try again. Default: 0 seconds (no

@@ -2,7 +2,7 @@ TACACS+ NG
 
 Marc Huber
 
-   $Id: 6f69a03ecda2da62e6c5b09e8be5ff992a7de976 $
+   $Id: b6b7b7860b714c1dd0e90f95d3519a8a245de87a $
      __________________________________________________________
 
    Table of Contents
@@ -5471,6 +5471,10 @@ id = spawnd {
     radius.key = mysecretkey
 
    RADSEC doesn't need this key definition.
+
+   On Linux, a socket of another local user can bind the UDP port
+   of a RADIUS/UDP or RADIUS/DTLS listener (see protocol in the
+   spawnd manual).
 
    Because the daemon detects the protocol, by default each
    listener takes each protocol: a listener for TACACS+ can also
