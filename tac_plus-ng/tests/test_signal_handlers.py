@@ -109,6 +109,8 @@ def refuses(address):
             s.connect(address)
         except ConnectionRefusedError:
             return True
+        except ConnectionResetError:    # the listener took the connection, then closed: poll again
+            return False
         return False
 
 
